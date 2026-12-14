@@ -175,16 +175,23 @@ describe("GitHub App configuration feeding the resolver", () => {
     vi.unstubAllEnvs();
   });
 
-  it("a partial App configuration yields no credentials, so resolution falls through", () => {
+  it("rejects incomplete App credentials before selecting a personal token", () => {
     vi.stubEnv("GITHUB_APP_ID", "123");
     vi.stubEnv("GITHUB_APP_INSTALLATION_ID", "456");
     vi.stubEnv("GITHUB_APP_PRIVATE_KEY", "");
-    expect(getGitHubAppCredentials()).toBeUndefined();
+    const resolve = () =>
+      resolveGitHubAuth(
+        sources({ appCredentials: getGitHubAppCredentials, cliToken: () => "cli-token" })
+      );
+    expect(resolve).toThrow(/GITHUB_APP_PRIVATE_KEY/);
+  });
 
-    const auth = resolveGitHubAuth(
-      sources({ appCredentials: getGitHubAppCredentials, cliToken: () => "cli-token" })
-    );
-    expect(auth).toMatchObject({ mode: "token", source: "cli-flag" });
+  it("rejects absent App credentials when required by the deployment", () => {
+    vi.stubEnv("GITHUB_APP_REQUIRED", "true");
+    vi.stubEnv("GITHUB_APP_ID", "");
+    vi.stubEnv("GITHUB_APP_INSTALLATION_ID", "");
+    vi.stubEnv("GITHUB_APP_PRIVATE_KEY", "");
+    expect(getGitHubAppCredentials).toThrow(/GITHUB_APP_ID/);
   });
 
   it("a complete App configuration is used, with escaped newlines in the key restored", () => {

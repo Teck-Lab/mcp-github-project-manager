@@ -55,8 +55,8 @@ higher tiers (App config, a `$SECRETS_DIR/GITHUB_TOKEN` file) and verify with
 A **GitHub App** configuration outranks all of the above: when `GITHUB_APP_ID`,
 `GITHUB_APP_PRIVATE_KEY` and `GITHUB_APP_INSTALLATION_ID` are all set, the server
 authenticates as the App installation and does not use a PAT. If only some of the
-three are set, the server silently falls through to the next credential tier — set all three or
-none. Credentials are resolved in one place, `resolveGitHubAuth()`.
+three are set, authentication fails. Check the named missing variable. When
+`GITHUB_APP_REQUIRED=true`, all three are always required.
 
 ---
 

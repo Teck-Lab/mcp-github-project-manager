@@ -12,7 +12,7 @@ vi.mock("@octokit/rest");
 
 describe("GitHubProjectRepository", () => {
   // createProjectV2 takes GraphQL node IDs, not the owner login / repo name, so
-  // `create()` resolves them first via GetUserNodeId + GetRepositoryNodeId.
+  // `create()` resolves them first via GetOwnerNodeId + GetRepositoryNodeId.
   const OWNER_NODE_ID = "U_kgDOtest-owner";
   const REPO_NODE_ID = "R_kgDOtest-repo";
 
@@ -72,7 +72,7 @@ describe("GitHubProjectRepository", () => {
 
       mockOctokit.graphql
         // Owner login -> node ID
-        .mockResolvedValueOnce({ user: { id: OWNER_NODE_ID } })
+        .mockResolvedValueOnce({ repositoryOwner: { id: OWNER_NODE_ID } })
         // Repo name -> node ID
         .mockResolvedValueOnce({ repository: { id: REPO_NODE_ID } })
         // Create mutation
@@ -112,7 +112,7 @@ describe("GitHubProjectRepository", () => {
       // Verify node-ID resolution happens before the mutation
       expect(mockOctokit.graphql).toHaveBeenNthCalledWith(
         1,
-        expect.stringContaining("query GetUserNodeId"),
+        expect.stringContaining("repositoryOwner(login: $login)"),
         expect.objectContaining({ login: config.owner })
       );
       expect(mockOctokit.graphql).toHaveBeenNthCalledWith(
@@ -183,7 +183,7 @@ describe("GitHubProjectRepository", () => {
       };
 
       mockOctokit.graphql
-        .mockResolvedValueOnce({ user: { id: OWNER_NODE_ID } })
+        .mockResolvedValueOnce({ repositoryOwner: { id: OWNER_NODE_ID } })
         .mockResolvedValueOnce({ repository: { id: REPO_NODE_ID } })
         .mockResolvedValueOnce({
           createProjectV2: {
@@ -268,6 +268,8 @@ describe("GitHubProjectRepository", () => {
 
       // Mock successful creation but failed description update
       mockOctokit.graphql
+        .mockResolvedValueOnce({ repositoryOwner: { id: OWNER_NODE_ID } })
+        .mockResolvedValueOnce({ repository: { id: REPO_NODE_ID } })
         .mockResolvedValueOnce({
           createProjectV2: {
             projectV2: mockCreateResponse,
@@ -278,6 +280,27 @@ describe("GitHubProjectRepository", () => {
       // Act & Assert
       await expect(repository.create(projectData)).rejects.toThrow(/Update failed/);
     });
+  });
+
+  it("returns GitHub-assigned option IDs when creating a select field", async () => {
+    const field = {
+      id: "PVTSSF_created",
+      name: "Priority",
+      dataType: "SINGLE_SELECT",
+      options: [{ id: "assigned-id", name: "High", color: "RED", description: "" }],
+    };
+    mockOctokit.graphql
+      .mockResolvedValueOnce({ createProjectV2Field: { projectV2Field: field } })
+      .mockResolvedValueOnce({
+        node: { fields: { nodes: [field], pageInfo: { hasNextPage: false, endCursor: null } } },
+      })
+      .mockResolvedValueOnce({ node: { field } });
+    const result = await repository.createField("PVT_example", {
+      name: field.name,
+      type: "single_select",
+      options: [{ ...field.options[0], id: "" }],
+    });
+    expect(result.options?.[0]?.id).toBe("assigned-id");
   });
 
   describe("owner and visibility", () => {
@@ -299,9 +322,9 @@ describe("GitHubProjectRepository", () => {
     it("creates the project under an organization owner and makes it public", async () => {
       (mockOctokit.graphql as unknown as ReturnType<typeof vi.fn>).mockImplementation(
         (query: string) => {
-          if (query.includes("GetUserNodeId")) return Promise.resolve({ user: null });
-          if (query.includes("GetOrganizationNodeId"))
-            return Promise.resolve({ organization: { id: "O_acme" } });
+          if (query.includes("user(login:")) throw new Error("NOT_FOUND");
+          if (query.includes("repositoryOwner(login:"))
+            return Promise.resolve({ repositoryOwner: { id: "O_acme" } });
           if (query.includes("createProjectV2"))
             return Promise.resolve({ createProjectV2: { projectV2: projectPayload } });
           return Promise.resolve({ updateProjectV2: { projectV2: projectPayload } });

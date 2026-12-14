@@ -275,7 +275,7 @@ export const GITHUB_APP_ID = getOptionalConfigValue("GITHUB_APP_ID", "");
 export const GITHUB_APP_PRIVATE_KEY = getOptionalConfigValue("GITHUB_APP_PRIVATE_KEY", "");
 export const GITHUB_APP_INSTALLATION_ID = getOptionalConfigValue("GITHUB_APP_INSTALLATION_ID", "");
 
-/** GitHub App credentials, or undefined when the App is not fully configured. */
+/** GitHub App credentials, or undefined when optional and unconfigured. */
 export function getGitHubAppCredentials(): GitHubAppCredentials | undefined {
   return readGitHubAppCredentials((name) => getOptionalConfigValue(name, ""));
 }

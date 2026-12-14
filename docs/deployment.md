@@ -322,7 +322,7 @@ available the server fails fast at startup.
 | `GITHUB_APP_PRIVATE_KEY` | App private key |
 | `GITHUB_APP_INSTALLATION_ID` | Installation ID |
 
-A partial App configuration falls through to the next credential rather than failing.
+A partial App configuration fails. Use `GITHUB_APP_REQUIRED=true` for App-only deployments.
 
 ### Optional (AI Features)
 

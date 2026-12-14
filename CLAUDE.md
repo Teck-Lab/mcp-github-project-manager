@@ -76,7 +76,7 @@ exactly like `pnpm run <script>`, and `npm test` like `pnpm test`.
 - Required: `GITHUB_OWNER`, `GITHUB_REPO`. `GITHUB_TOKEN` is NOT required.
 - GitHub credential chain, first hit wins, re-resolved per tool call:
   1. GitHub App installation (`GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY` +
-     `GITHUB_APP_INSTALLATION_ID`; a partial config falls through)
+     `GITHUB_APP_INSTALLATION_ID`. A partial configuration fails.)
   2. `--token` CLI flag
   3. `$SECRETS_DIR/GITHUB_TOKEN` file
   4. `GITHUB_TOKEN` env

@@ -32,7 +32,7 @@ export interface GitHubAuthSources {
  * Pick the credential from `sources`. Precedence, highest first:
  *
  * 1. GitHub App installation (all of GITHUB_APP_ID / GITHUB_APP_PRIVATE_KEY /
- *    GITHUB_APP_INSTALLATION_ID; a partial configuration falls through)
+ *    GITHUB_APP_INSTALLATION_ID; a partial configuration fails closed)
  * 2. `--token` CLI flag
  * 3. `$SECRETS_DIR/GITHUB_TOKEN`
  * 4. `GITHUB_TOKEN` environment variable

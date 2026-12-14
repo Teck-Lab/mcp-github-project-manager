@@ -427,7 +427,7 @@ container.register("ProjectManagementService", {
 (`infrastructure/github/auth/resolveGitHubAuth.ts`), which returns a
 `GitHubAuth` (`mode`, `source`, `octokitAuth()`, `getToken()`). Six tiers, first
 hit wins: a complete GitHub App config (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`,
-`GITHUB_APP_INSTALLATION_ID`; a partial config falls through) → `--token` →
+`GITHUB_APP_INSTALLATION_ID`, partial configurations fail) → `--token` →
 `$SECRETS_DIR/GITHUB_TOKEN` → `GITHUB_TOKEN` → stored OAuth token
 (`auth login`) → `gh auth token`. Repositories are built only through
 `GitHubRepositoryFactory.fromAuth(auth, owner, repo)`.

@@ -38,7 +38,7 @@ required** — App-only, OAuth-only and `gh`-only setups boot fine.
 
 Credentials are resolved per tool call; the first hit wins:
 
-1. **GitHub App installation** — `GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY` + `GITHUB_APP_INSTALLATION_ID` (a partial config falls through to the next tier)
+1. **GitHub App installation** — `GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY` + `GITHUB_APP_INSTALLATION_ID` (partial configuration stops authentication)
 2. `--token` CLI flag
 3. `$SECRETS_DIR/GITHUB_TOKEN` file (when `SECRETS_DIR` is set)
 4. `GITHUB_TOKEN` environment variable
@@ -84,8 +84,8 @@ timeout, stderr discarded) — no OAuth app or token configuration needed.
 | `GITHUB_APP_PRIVATE_KEY` | App private key (literal `\n` escapes are converted to newlines) |
 | `GITHUB_APP_INSTALLATION_ID` | Installation ID |
 
-A **partial** App configuration falls through to the remaining tiers rather
-than failing, so a half-set environment cannot lock the server out.
+Set `GITHUB_APP_REQUIRED=true` to require installation authentication even
+when all three values are absent. A partial App configuration always fails.
 
 #### OAuth device flow (`auth login`)
 

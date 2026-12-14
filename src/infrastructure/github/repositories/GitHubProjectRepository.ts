@@ -1143,7 +1143,7 @@ export class GitHubProjectRepository extends BaseGitHubRepository implements Pro
         id: createdField.id,
         name: createdField.name,
         type: fieldDetails?.type || field.type, // Use fetched type or fallback to original
-        options: field.options || [],
+        options: fieldDetails?.options ?? field.options ?? [],
         description: field.description,
         required: field.required || false,
         defaultValue: field.defaultValue,
