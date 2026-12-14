@@ -61,7 +61,7 @@ export function readCalls(artifactsDir: string): CallRecord[] {
 }
 
 function cell(value: string): string {
-  return value.replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ");
+  return value.replace(/[\\|]/g, "\\$&").replace(/\s*\n\s*/g, " ");
 }
 
 function icon(status: string): string {
