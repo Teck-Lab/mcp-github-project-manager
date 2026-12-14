@@ -1,8 +1,19 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { countOf } from "../../domain/text";
 import { CACHE_DIRECTORY, EVENT_RETENTION_DAYS, MAX_EVENTS_IN_MEMORY } from "../../env";
 import { type ILogger, Logger } from "../logger/index";
 import type { ResourceEvent } from "./GitHubWebhookHandler";
+
+/**
+ * `events-<date>.jsonl` (current layout: one rolling file per day) or the legacy
+ * `events-<date>-<n>.json` array files, which stay readable. Group 1 is the date.
+ *
+ * The event log is a per-instance file: one server process appends to it. Two
+ * instances sharing a directory would interleave days; run a single writer (see
+ * docs/features/persistence-and-events.md).
+ */
+const EVENT_FILE_PATTERN = /^events-(\d{4}-\d{2}-\d{2})(?:-\d{4})?\.jsonl?$/;
 
 export interface EventStoreOptions {
   retentionDays: number;
@@ -15,11 +26,83 @@ export interface EventQuery {
   resourceType?: string;
   resourceId?: string;
   eventType?: string;
+  /** Fine-grained kind, e.g. `issues.labeled`, `insight.raised`. */
+  kind?: string;
   source?: string;
   fromTimestamp?: string;
   toTimestamp?: string;
   limit?: number;
   offset?: number;
+}
+
+export interface EventPageQuery extends Omit<EventQuery, "offset" | "limit"> {
+  /** Opaque cursor from a previous page's `nextCursor`; omit for the first page. */
+  cursor?: string;
+  /** Page size, 1..{@link MAX_EVENT_PAGE_SIZE}; default {@link DEFAULT_EVENT_PAGE_SIZE}. */
+  limit?: number;
+}
+
+export interface EventPage {
+  /** Newest first. */
+  events: ResourceEvent[];
+  /** Pass back as `cursor` for the next (older) page; absent on the last page. */
+  nextCursor?: string;
+}
+
+export const DEFAULT_EVENT_PAGE_SIZE = 100;
+export const MAX_EVENT_PAGE_SIZE = 1000;
+
+/** Thrown for a cursor that was not issued by {@link EventStore.getEventsPage}. */
+export class InvalidEventCursorError extends Error {
+  constructor() {
+    super("Invalid event cursor: pass the nextCursor value returned by a previous page unchanged");
+    this.name = "InvalidEventCursorError";
+  }
+}
+
+interface CursorPosition {
+  t: string;
+  i: string;
+}
+
+/** Total order, newest first: timestamp desc, then id desc (ids are unique). */
+function compareNewestFirst(a: ResourceEvent, b: ResourceEvent): number {
+  if (a.timestamp !== b.timestamp) return a.timestamp < b.timestamp ? 1 : -1;
+  if (a.id === b.id) return 0;
+  return a.id < b.id ? 1 : -1;
+}
+
+function encodeCursor(event: ResourceEvent): string {
+  const position: CursorPosition = { t: event.timestamp, i: event.id };
+  return Buffer.from(JSON.stringify(position), "utf8").toString("base64url");
+}
+
+function decodeCursor(cursor: string): CursorPosition {
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      typeof (parsed as CursorPosition).t === "string" &&
+      typeof (parsed as CursorPosition).i === "string"
+    ) {
+      return parsed as CursorPosition;
+    }
+  } catch {
+    // fall through
+  }
+  throw new InvalidEventCursorError();
+}
+
+function matchesQuery(event: ResourceEvent, query: EventQuery): boolean {
+  if (query.resourceType && event.resourceType !== query.resourceType) return false;
+  if (query.resourceId && event.resourceId !== query.resourceId) return false;
+  if (query.eventType && event.type !== query.eventType) return false;
+  if (query.kind && event.kind !== query.kind) return false;
+  if (query.source && event.source !== query.source) return false;
+  if (query.fromTimestamp && event.timestamp < query.fromTimestamp) return false;
+  if (query.toTimestamp && event.timestamp > query.toTimestamp) return false;
+  return true;
 }
 
 export interface EventStoreStats {
@@ -41,10 +124,8 @@ export class EventStore {
   private memoryBuffer: ResourceEvent[] = [];
   private eventIndex = new Map<string, number>(); // eventId -> buffer index
 
-  // File rotation tracking
-  private currentFileDate: string = "";
-  private currentFileEvents: number = 0;
-  private readonly maxEventsPerFile = 10000;
+  // All writes run one at a time: concurrent appenders cannot interleave or lose events.
+  private writeChain: Promise<unknown> = Promise.resolve();
 
   constructor(options?: Partial<EventStoreOptions>, logger?: ILogger) {
     this.logger = logger ?? Logger.getInstance();
@@ -62,24 +143,13 @@ export class EventStore {
    * Store a new event
    */
   async storeEvent(event: ResourceEvent): Promise<void> {
-    try {
-      await this.ensureDirectoryExists();
-
-      // Add to memory buffer
-      this.addToMemoryBuffer(event);
-
-      // Persist to disk
-      await this.persistEvent(event);
-
-      this.logger.debug(`Stored event ${event.id} (${event.type} ${event.resourceType})`);
-    } catch (error) {
-      this.logger.error(`Failed to store event ${event.id}:`, error);
-      throw error;
-    }
+    await this.storeEvents([event]);
   }
 
   /**
-   * Store multiple events in batch
+   * Store events as one serialized batch. Persisted first, then buffered: a failed
+   * write leaves nothing in memory, so a retry of the same event stores it again.
+   * An event id already stored is a redelivery and is ignored.
    */
   async storeEvents(events: ResourceEvent[]): Promise<void> {
     if (events.length === 0) {
@@ -87,19 +157,25 @@ export class EventStore {
     }
 
     try {
-      await this.ensureDirectoryExists();
+      await this.enqueue(async () => {
+        await this.ensureDirectoryExists();
 
-      // Add all to memory buffer
-      for (const event of events) {
-        this.addToMemoryBuffer(event);
-      }
+        const seen = new Set<string>();
+        const fresh = events.filter((event) => {
+          if (this.eventIndex.has(event.id) || seen.has(event.id)) return false;
+          seen.add(event.id);
+          return true;
+        });
+        if (fresh.length === 0) return;
 
-      // Persist all to disk
-      await this.persistEvents(events);
-
-      this.logger.debug(`Stored ${events.length} events in batch`);
+        await this.appendToDisk(fresh);
+        for (const event of fresh) {
+          this.addToMemoryBuffer(event);
+        }
+        this.logger.debug(`Stored ${countOf(fresh.length, "event")}`);
+      });
     } catch (error) {
-      this.logger.error(`Failed to store ${events.length} events in batch:`, error);
+      this.logger.error(`Failed to store ${countOf(events.length, "event")}:`, error);
       throw error;
     }
   }
@@ -137,6 +213,69 @@ export class EventStore {
       fromTimestamp: timestamp,
       limit: limit || 1000,
     });
+  }
+
+  /**
+   * Cursor-paginated read, newest first, in a total order (timestamp, id) that does
+   * not change as events arrive: paging to the end returns every matching event
+   * exactly once, and events stored mid-walk (newer than the first page) never
+   * shift later pages. Memory is read first; disk only when memory cannot fill the
+   * page.
+   */
+  async getEventsPage(query: EventPageQuery = {}): Promise<EventPage> {
+    const limit = Math.min(
+      Math.max(1, Math.floor(query.limit ?? DEFAULT_EVENT_PAGE_SIZE)),
+      MAX_EVENT_PAGE_SIZE
+    );
+    const position = query.cursor ? decodeCursor(query.cursor) : undefined;
+    // Cursor position is inclusive for the disk/memory filters, exact for the cut below.
+    const filter: EventQuery = {
+      resourceType: query.resourceType,
+      resourceId: query.resourceId,
+      eventType: query.eventType,
+      kind: query.kind,
+      source: query.source,
+      fromTimestamp: query.fromTimestamp,
+      toTimestamp:
+        position && (!query.toTimestamp || position.t < query.toTimestamp)
+          ? position.t
+          : query.toTimestamp,
+    };
+    const afterCursor = (e: ResourceEvent): boolean =>
+      !position || e.timestamp < position.t || (e.timestamp === position.t && e.id < position.i);
+
+    // Fetch one extra to know whether another page exists.
+    let candidates = this.queryMemoryBuffer(filter).filter(afterCursor);
+    if (candidates.length <= limit) {
+      const disk = (await this.queryDiskEvents(filter)).filter(afterCursor);
+      candidates = this.mergeAndDeduplicateEvents(candidates, disk);
+    }
+    candidates.sort(compareNewestFirst);
+
+    const events = candidates.slice(0, limit);
+    const page: EventPage = { events };
+    if (candidates.length > limit) {
+      page.nextCursor = encodeCursor(events[events.length - 1]);
+    }
+    return page;
+  }
+
+  /**
+   * Events strictly newer than `lastEventId` (SSE `Last-Event-ID` resume), oldest
+   * first so a client replays in order. An id the store no longer holds resumes from
+   * nothing rather than guessing a time.
+   */
+  async getEventsSince(lastEventId: string, limit = 100): Promise<ResourceEvent[]> {
+    const all = this.mergeAndDeduplicateEvents(
+      this.queryMemoryBuffer({}),
+      await this.queryDiskEvents({})
+    );
+    const anchor = all.find((e) => e.id === lastEventId);
+    if (!anchor) return [];
+    return all
+      .filter((e) => compareNewestFirst(e, anchor) < 0)
+      .sort((a, b) => compareNewestFirst(b, a))
+      .slice(0, limit);
   }
 
   /**
@@ -239,82 +378,58 @@ export class EventStore {
     });
   }
 
-  /**
-   * Persist event to disk
-   */
-  private async persistEvent(event: ResourceEvent): Promise<void> {
-    await this.persistEvents([event]);
+  /** Runs `task` after every earlier write finished; a failed write does not block later ones. */
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.writeChain.then(task);
+    this.writeChain = run.catch(() => undefined);
+    return run;
   }
 
   /**
-   * Persist multiple events to disk
+   * Append events to today's single JSONL file (one JSON document per line). Only
+   * ever called from inside {@link enqueue}.
    */
-  private async persistEvents(events: ResourceEvent[]): Promise<void> {
-    if (events.length === 0) {
-      return;
-    }
-
+  private async appendToDisk(events: ResourceEvent[]): Promise<void> {
     const today = new Date().toISOString().split("T")[0]; // YYYY-MM-DD
-
-    // Check if we need a new file
-    if (this.currentFileDate !== today || this.currentFileEvents >= this.maxEventsPerFile) {
-      this.currentFileDate = today;
-      this.currentFileEvents = 0;
-    }
-
-    const filename = this.getEventFileName(today, this.currentFileEvents);
-    const filepath = path.join(this.eventsDirectory, filename);
-
+    const filepath = path.join(this.eventsDirectory, this.getEventFileName(today));
+    const lines = `${events.map((event) => JSON.stringify(event)).join("\n")}\n`;
     try {
-      // Read existing events if file exists
-      let existingEvents: ResourceEvent[] = [];
-      try {
-        const content = await fs.readFile(filepath, "utf8");
-        existingEvents = JSON.parse(content);
-      } catch {
-        // File doesn't exist or is empty, start fresh
-      }
-
-      // Append new events
-      existingEvents.push(...events);
-
-      // Write back to file
-      await fs.writeFile(filepath, JSON.stringify(existingEvents, null, 2));
-
-      this.currentFileEvents += events.length;
+      await fs.appendFile(filepath, lines, "utf8");
     } catch (error) {
       this.logger.error(`Failed to persist events to ${filepath}:`, error);
       throw error;
     }
   }
 
+  /** Event files on disk: `events-<date>.jsonl`, plus legacy `events-<date>-<n>.json` arrays. */
+  private async listEventFiles(): Promise<string[]> {
+    const files = await fs.readdir(this.eventsDirectory);
+    return files.filter((f) => EVENT_FILE_PATTERN.test(f)).sort();
+  }
+
+  /** Every event in one file. A malformed JSONL line (torn write) is skipped, not fatal. */
+  private async readEventFile(file: string): Promise<ResourceEvent[]> {
+    const content = await fs.readFile(path.join(this.eventsDirectory, file), "utf8");
+    if (file.endsWith(".json")) {
+      return JSON.parse(content) as ResourceEvent[];
+    }
+    const events: ResourceEvent[] = [];
+    for (const line of content.split("\n")) {
+      if (line.trim() === "") continue;
+      try {
+        events.push(JSON.parse(line) as ResourceEvent);
+      } catch {
+        this.logger.warn(`Skipping a malformed line in event file ${file}`);
+      }
+    }
+    return events;
+  }
+
   /**
    * Query events from memory buffer
    */
   private queryMemoryBuffer(query: EventQuery): ResourceEvent[] {
-    let events = [...this.memoryBuffer];
-
-    // Apply filters
-    if (query.resourceType) {
-      events = events.filter((e) => e.resourceType === query.resourceType);
-    }
-    if (query.resourceId) {
-      events = events.filter((e) => e.resourceId === query.resourceId);
-    }
-    if (query.eventType) {
-      events = events.filter((e) => e.type === query.eventType);
-    }
-    if (query.source) {
-      events = events.filter((e) => e.source === query.source);
-    }
-    if (query.fromTimestamp) {
-      events = events.filter((e) => e.timestamp >= query.fromTimestamp!);
-    }
-    if (query.toTimestamp) {
-      events = events.filter((e) => e.timestamp <= query.toTimestamp!);
-    }
-
-    return events;
+    return this.memoryBuffer.filter((e) => matchesQuery(e, query));
   }
 
   /**
@@ -324,33 +439,19 @@ export class EventStore {
     const events: ResourceEvent[] = [];
 
     try {
-      const files = await fs.readdir(this.eventsDirectory);
-      const eventFiles = files.filter((f) => f.startsWith("events-") && f.endsWith(".json"));
-
-      for (const file of eventFiles) {
+      for (const file of await this.listEventFiles()) {
         try {
-          const filepath = path.join(this.eventsDirectory, file);
-          const content = await fs.readFile(filepath, "utf8");
-          const fileEvents: ResourceEvent[] = JSON.parse(content);
-
-          // Apply basic filtering
-          const filteredEvents = fileEvents.filter((event) => {
-            if (query.resourceType && event.resourceType !== query.resourceType) return false;
-            if (query.resourceId && event.resourceId !== query.resourceId) return false;
-            if (query.eventType && event.type !== query.eventType) return false;
-            if (query.source && event.source !== query.source) return false;
-            if (query.fromTimestamp && event.timestamp < query.fromTimestamp) return false;
-            if (query.toTimestamp && event.timestamp > query.toTimestamp) return false;
-            return true;
-          });
-
-          events.push(...filteredEvents);
+          const fileEvents = await this.readEventFile(file);
+          events.push(...fileEvents.filter((event) => matchesQuery(event, query)));
         } catch (error) {
           this.logger.warn(`Failed to read event file ${file}:`, error);
         }
       }
     } catch (error) {
-      this.logger.error("Failed to query disk events:", error);
+      // No events directory means nothing was ever persisted.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        this.logger.error("Failed to query disk events:", error);
+      }
     }
 
     return events;
@@ -415,12 +516,9 @@ export class EventStore {
     return events;
   }
 
-  /**
-   * Get event file name
-   */
-  private getEventFileName(date: string, sequence: number): string {
-    const paddedSequence = sequence.toString().padStart(4, "0");
-    return `events-${date}-${paddedSequence}.json`;
+  /** One rolling file per day. */
+  private getEventFileName(date: string): string {
+    return `events-${date}.jsonl`;
   }
 
   /**
@@ -430,12 +528,8 @@ export class EventStore {
     let deletedFiles = 0;
 
     try {
-      const files = await fs.readdir(this.eventsDirectory);
-      const eventFiles = files.filter((f) => f.startsWith("events-") && f.endsWith(".json"));
-
-      for (const file of eventFiles) {
-        // Extract date from filename
-        const dateMatch = file.match(/events-(\d{4}-\d{2}-\d{2})-/);
+      for (const file of await this.listEventFiles()) {
+        const dateMatch = EVENT_FILE_PATTERN.exec(file);
         if (dateMatch) {
           const fileDate = new Date(dateMatch[1]);
           if (fileDate < cutoffDate) {
@@ -447,7 +541,10 @@ export class EventStore {
         }
       }
     } catch (error) {
-      this.logger.error("Failed to cleanup disk files:", error);
+      // No events directory means nothing was ever persisted: nothing to clean.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        this.logger.error("Failed to cleanup disk files:", error);
+      }
     }
 
     return deletedFiles;
@@ -461,19 +558,13 @@ export class EventStore {
     let totalSize = 0;
 
     try {
-      const files = await fs.readdir(this.eventsDirectory);
-      const eventFiles = files.filter((f) => f.startsWith("events-") && f.endsWith(".json"));
-
-      for (const file of eventFiles) {
+      for (const file of await this.listEventFiles()) {
         try {
           const filepath = path.join(this.eventsDirectory, file);
           const stats = await fs.stat(filepath);
           totalSize += stats.size;
 
-          // Count events in file
-          const content = await fs.readFile(filepath, "utf8");
-          const events = JSON.parse(content);
-          eventCount += events.length;
+          eventCount += (await this.readEventFile(file)).length;
         } catch (error) {
           this.logger.warn(`Failed to get stats for event file ${file}:`, error);
         }

@@ -8,8 +8,8 @@ MCP GitHub Project Manager follows Clean Architecture principles with clear sepa
 ┌──────────────────────────────────────────────────────────────────┐
 │                         MCP Layer                                │
 │  ┌──────────────┐ ┌────────────┐ ┌──────────────┐ ┌───────────┐ │
-│  │ 20 Compound  │ │ Resources  │ │ Req Handling  │ │ Graceful  │ │
-│  │ Tools (169   │ │            │ │              │ │ Shutdown  │ │
+│  │ 21 Compound  │ │ Resources  │ │ Req Handling  │ │ Graceful  │ │
+│  │ Tools (193   │ │            │ │              │ │ Shutdown  │ │
 │  │ actions)     │ │            │ │              │ │           │ │
 │  └──────────────┘ └────────────┘ └──────────────┘ └───────────┘ │
 ├──────────────────────────────────────────────────────────────────┤
@@ -41,16 +41,14 @@ MCP GitHub Project Manager follows Clean Architecture principles with clear sepa
 
 ### Domain Layer (`src/domain/`)
 
-Core business entities, type definitions, validation schemas, and repository interfaces.
-22 files grouped by concern:
+Core business entities, type definitions, validation schemas, and repository interfaces, grouped by concern:
 
 **Core types**
 
 | File | Purpose |
 |------|---------|
 | `types.ts` | Core entities (Issue, Milestone, Sprint, Project) and repository interfaces (`IssueRepository`, `MilestoneRepository`, `SprintRepository`, `ProjectRepository`) |
-| `errors.ts` | Domain-specific error types (`DomainError`, `ValidationError`, `NotFoundError`, `ConflictError`) |
-| `project-types.ts` | Extended project entity types and creation DTOs |
+| `errors.ts` | Domain-specific error types (`DomainError`, `ValidationError`, `ResourceNotFoundError`, `UnauthorizedError`, `GitHubApiError`, `RateLimitError`, `ConfigurationError`, …) |
 | `resource-types.ts` | Cached-resource metadata, staleness, and sync-state types |
 | `mcp-types.ts` | MCP tool/resource descriptor types and request/response shapes |
 
@@ -62,6 +60,7 @@ Core business entities, type definitions, validation schemas, and repository int
 | `MilestoneEntity` | Rich domain entity for GitHub Milestones with computed properties (`isOverdue`, `daysUntilDue`, `progressPercent`) and business logic (`updateProgress`, `close`, `addIssue`) |
 | `SprintEntity` | Rich domain entity for Sprints with computed properties (`durationInDays`, `daysRemaining`, `isCurrent`, `velocity`) and business logic (`start`, `complete`, `addIssue`, `moveIssueTo`) |
 | `ProjectEntity` | Rich domain entity for GitHub Projects with computed properties (`health`, `activityLevel`, `isStale`) and business logic (`addField`, `close`, `archive`) |
+| `PullRequestEntity` | Rich domain entity for GitHub Pull Requests |
 
 **AI types**
 
@@ -82,7 +81,7 @@ Core business entities, type definitions, validation schemas, and repository int
 | `sprint-planning-types.ts` | Sprint capacity, velocity, risk, and planning types |
 | `roadmap-planning-types.ts` | Roadmap themes, milestones, and AI planning types |
 | `issue-intelligence-types.ts` | Issue triage, enrichment, label suggestions, and duplicate detection types |
-| `automation-types.ts` | Project automation rule definitions and trigger types |
+| `automation-types.ts` | Project automation workflow definitions (GitHub `ProjectV2Workflow`) |
 | `template-types.ts` | Project template descriptors and field/view definitions |
 | `task-context-schemas.ts` | Zod schemas for rich task-context payloads (business, technical, implementation) |
 
@@ -100,12 +99,20 @@ Core business entities, type definitions, validation schemas, and repository int
 | `type-guards.ts` | Runtime type-guard functions for domain entities |
 | `config-schema.ts` | Zod schemas for server configuration; validates env vars at startup |
 
+**Domain events and value objects**
+
+| Directory / File | Purpose |
+|------------------|---------|
+| `events/` | `DomainEvent`, `AgentEvents`, `DomainEventBus` — in-process domain event plumbing |
+| `value-objects/` | `SprintMetrics`, `MilestoneMetrics` — computed metric value objects |
+| `entities/` | Rich domain entities (see below) |
+
 ### Domain Entities Layer (`src/domain/entities/`)
 
-Rich domain models with behavior and business logic. These entities implement the existing interfaces for backward compatibility while adding computed properties and invariant enforcement.
+Rich domain models with behavior and business logic. Each entity implements the matching plain interface (`IssueEntity implements Issue`, etc.), so it can be handed anywhere the plain shape is expected, while adding computed properties and invariant enforcement. The domain layer holds types, zod schemas, errors, and this entity/value-object behavior; it imports nothing from `services/` or `infrastructure/`. See [ADR-005](adr/005-rich-domain-entities.md).
 
 **Design Principles:**
-- **Backward Compatibility**: All entities implement the original interfaces (`IssueEntity implements Issue`, etc.)
+- **Interface conformity**: All entities implement the plain interfaces (`IssueEntity implements Issue`, etc.)
 - **Factory Methods**: `fromData()` for creating from existing data, `create()` for new instances
 - **Computed Properties**: Derived values calculated from entity state (e.g., `isOpen`, `isOverdue`)
 - **Business Logic**: Methods that enforce invariants and encapsulate domain rules
@@ -137,33 +144,32 @@ const plainIssue = issue.toData();
 
 ### Infrastructure Layer (`src/infrastructure/`)
 
-External integrations and technical concerns. 16 subdirectories:
+External integrations and technical concerns. 15 subdirectories:
 
 | Directory | Purpose |
 |-----------|---------|
-| `github/` | GitHub REST/GraphQL API integration — repositories, `GitHubRepositoryFactory`, `RateLimitManager`, error handling |
-| `tools/` | MCP tool definitions: 20 compound tools (169 actions) exposed to MCP clients, with `CompoundExecutor` routing to internal granular executors. `ToolRegistry`, `ToolValidator`, schemas |
+| `github/` | GitHub REST/GraphQL API integration — repositories, `GitHubRepositoryFactory` (`fromAuth`), `auth/` (`GitHubAuth`, `resolveGitHubAuth`: six-tier chain, App outranks tokens; OAuth device flow), `GitHubRequestExecutor` (the one retry + rate-limit path), `RateLimitManager` (proactive budgeting against `RATE_LIMIT_FLOOR`), error handling |
+| `tools/` | MCP tool definitions: <!-- count:tools -->21<!-- /count --> compound tools (<!-- count:actions -->195<!-- /count --> actions) exposed to MCP clients. `compound/` holds one module per tool (`tools/<tool>/schema.ts` and `tools/<tool>/executor.ts`, aggregated by `tools/index.ts`), helpers shared by several executors (`shared/`), tool definitions, per-tool `_meta.schemaVersion` (`schema-version.ts`) and `register-executors.ts`; the granular per-operation tools (`*-tools.ts`, `schemas/`) stay registered in `ToolRegistry` as internal implementation contracts and are not listed over MCP. `ToolRegistry`, `ToolValidator`, `tool-factory.ts` (`createGitHubFactory`) and `shared-services.ts` |
 | `cache/` | In-memory caching with TTL and LRU eviction (`ResourceCache`), persistence adapter |
-| `resilience/` | Circuit breaker (`CircuitBreakerService`), retry policies, `AIResiliencePolicy` |
+| `resilience/` | `CircuitBreakerService` and `AIResiliencePolicy` (circuit breaker, timeout and retry around AI provider calls) — GitHub calls are retried by `GitHubRequestExecutor`, not here |
 | `events/` | Webhook handling (`GitHubWebhookHandler`), `EventStore` with persistence, `EventSubscriptionManager` |
 | `health/` | Health check endpoints (`HealthService`) |
 | `lifecycle/` | `GracefulShutdown` — tracks in-flight requests, drains on SIGTERM/SIGINT, force-exits after timeout |
-| `logger/` | `StructuredLogger` (JSON or text to stderr), log-level filtering |
+| `logger/` | `ConsoleLogger` / `Logger` (text or JSON lines to stderr; honors `LOG_LEVEL` and `LOG_FORMAT`, carries the active correlation id), `redactSecrets()` |
 | `persistence/` | `FilePersistenceAdapter` for durable cache/event state |
 | `secrets/` | `SecretProvider` — layered secret resolution (file-mounted → env var); Vault/AWS SM extension point |
-| `mcp/` | `MCPResponseFormatter`, `MCPErrorHandler` — MCP protocol response/error shaping |
-| `validation/` | `ValidationRuleEngine`, `PRDValidator`, pluggable rule definitions |
-| `resource/` | `ResourceFactory`, `ResourceManager`, `ResourceRelationshipManager`, `OptimisticLockManager` |
-| `observability/` | `CorrelationContext` (request tracing), `TracingLogger` |
-| `http/` | `WebhookServer` — HTTP server for incoming webhooks and SSE connections |
-| `agent/` | `AgentStore` (issue-backed agent registry with optimistic concurrency), `WorkProductStore` (structured issue comments), `ProjectFieldSetup` (custom field provisioning for agent claims) |
+| `mcp/` | `ToolDispatcher` (argument validation → budget gate → audited execution in an OTel span → budget debit → result formatting), `MCPResponseFormatter`, `resources.ts`, `prompts.ts`, budget-debit metadata |
+| `observability/` | `CorrelationContext` (AsyncLocalStorage trace context), `MutationAuditLog` (append-only redacted JSONL of state-changing calls), `SecurityAuditLog`, `otel.ts` (opt-in OTLP tracing) |
+| `http/` | `HttpServer` — the one HTTP listener (shared auth, CORS, rate limit, 404/405); features mount as route modules in `http/routes/` (`webhooks`, `events`, `health`, `oauth-metadata`) |
+| `agent/` | `AgentStore` (agent registry: `registry.json` on the `agent-registry` branch, Contents API with sha compare-and-swap), `LegacyAgentRegistry` (one-time import of the old registry issue), `OpsPolicyStore` (team process policy: `ops/policy.json` on the `agent-registry` branch, sha CAS, short read cache; ADR-021), `WorkProductStore` (structured issue comments), `ProjectFieldSetup` (custom field provisioning for agent claims) |
+| `idempotency/` | `IdempotencyStore` — `idempotencyKey` replay for create actions (24 h TTL, request fingerprint, audit-log recovery) |
 
 ### Service Layer (`src/services/`)
 
-Business logic coordination. 27 top-level services plus supporting subdirectories.
+Business logic coordination, split into focused, independently-testable services.
 
-`ProjectManagementService` is a thin facade that delegates to focused,
-independently-testable services.
+`ProjectManagementService` is a thin facade: it holds the per-feature services and
+exposes each through a typed getter (`pms.issues`, `pms.sprints`, …). It adds no behavior of its own.
 
 **Services return plain interfaces** — CRUD services return plain domain interfaces
 (`Issue`, `Milestone`, `Sprint`, `Project`) for direct MCP serialization compatibility.
@@ -182,25 +188,25 @@ console.log(issue.labels);       // string[]
 
 | Service | Responsibility |
 |---------|----------------|
-| `ProjectManagementService` | Facade — delegates to all services below |
+| `ProjectManagementService` | Facade — typed getters over the services below; no behavior of its own |
 
 **Core CRUD**
 
 | Service | Returns | Responsibility |
 |---------|---------|----------------|
-| `IssueService` | `IssueEntity` | Issue CRUD, comments, Projects v2 draft issues |
+| `IssueService` | `Issue` | Issue CRUD, comments, Projects v2 draft issues, native blockers and issue types |
 | `PullRequestService` | PR types | PR listing with filtering |
-| `MilestoneService` | `MilestoneEntity` | Milestone CRUD and metrics |
+| `MilestoneService` | `Milestone` | Milestone CRUD and metrics |
 | `LabelService` | Label types | Label CRUD |
 
 **Project management**
 
 | Service | Returns | Responsibility |
 |---------|---------|----------------|
-| `ProjectStatusService` | `ProjectEntity` | Project CRUD |
+| `ProjectStatusService` | `Project` | Project CRUD (incl. close/reopen) |
 | `ProjectTemplateService` | Template types | Template + field/view management |
 | `ProjectLinkingService` | Linking types | Project item / repo / team linking |
-| `ProjectAutomationService` | Automation types | Automation-rule management |
+| `ProjectAutomationService` | Automation types | Project workflows (`ProjectV2Workflow`): list, get, delete |
 
 **Field / View / Item**
 
@@ -213,7 +219,7 @@ console.log(issue.labels);       // string[]
 
 | Service | Returns | Responsibility |
 |---------|---------|----------------|
-| `SprintPlanningService` | `SprintEntity` | Sprint planning and capacity |
+| `SprintPlanningService` | `Sprint` | Sprint planning and capacity (wraps `SprintEntity` for its invariants) |
 | `RoadmapService` | Roadmap types | Full-roadmap creation (project + milestones + issues) |
 | `RoadmapPlanningService` | Planning types | AI roadmap/milestone planning |
 
@@ -221,7 +227,13 @@ console.log(issue.labels);       // string[]
 
 | Service | Returns | Responsibility |
 |---------|---------|----------------|
-| `SubIssueService` | `IssueEntity` | Hierarchical issue dependencies |
+| `SubIssueService` | `Issue` | Hierarchical issue dependencies |
+
+**Analytics**
+
+| Service | Responsibility |
+|---------|----------------|
+| `AnalyticsService` | Read-only sprint velocity, burndown, cycle time, throughput and project summary over project items (backs the `analytics` tool) |
 
 **AI-powered**
 
@@ -245,7 +257,7 @@ console.log(issue.labels);       // string[]
 
 | Service | Responsibility |
 |---------|----------------|
-| `TaskCheckoutService` | Task claiming (strategy-driven, dependency-aware, atomic), releasing, completion, review workflow (submit/approve/reject), heartbeat history, stale reclaim — manages agent_status/agent_claimed_by project fields |
+| `TaskCheckoutService` | Task claiming (strategy-driven, dependency-aware, atomic), releasing, completion, review workflow (submit/approve/reject), item-level heartbeats (`ItemHeartbeatStore`; registry written only on cold changes), stale reclaim over the newer of item and registry beat — manages agent_status/agent_claimed_by/agent_heartbeat_at/agent_progress project fields. Registry writes go through `AgentStore.createAgent`/`updateAgent` (field-level CAS) |
 | `AgentContextService` | Enriched task context assembly (issue, parent, milestone, related issues, acceptance criteria) + best-effort AI suggestions (criteria, complexity, guidance) |
 | `WorkProductService` | Work product submission — records structured comments on issues with test results |
 | `AgentBudgetService` | Per-agent token budget tracking, warning thresholds, hard stops, periodic resets, usage recording |
@@ -255,24 +267,38 @@ console.log(issue.labels);       // string[]
 
 | Directory | Contents |
 |-----------|----------|
-| `ai/` | 14 files — `AIServiceFactory`, `AITaskProcessor`, `TokenCounter`, `AIResponseCache`, `ConfidenceScorer`, `BacklogPrioritizer`, `LabelSuggestionService`, `DuplicateDetectionService`, `IssueEnrichmentAIService`, `RelatedIssueLinkingService`, `RoadmapAIService`, `SprintCapacityAnalyzer`, `SprintRiskAssessor`, `SprintSuggestionService`; plus `prompts/` (9 prompt templates) |
-| `context/` | 3 files — `DependencyContextGenerator`, `CodeExampleGenerator`, `ContextualReferenceGenerator` |
-| `validation/` | 1 file — `ContextQualityValidator` |
-| `templates/` | 3 files — `TemplateEngine`, `TemplateParser`, `TemplateValidator` |
-| `utils/` | 2 files — `InputSanitizer`, `ErrorMapper` |
+| `ai/` | `AIServiceFactory`, `AITaskProcessor`, `TokenCounter`, `TokenBudgetManager` (per-session AI token budget, `AI_SESSION_TOKEN_LIMIT`; distinct from the per-agent budget), `AIResponseCache` (consumed by `TaskContextGenerationService`), `ConfidenceScorer`, `BacklogPrioritizer`, `LabelSuggestionService`, `DuplicateDetectionService`, `IssueEnrichmentAIService`, `RelatedIssueLinkingService`, `RoadmapAIService`, `SprintCapacityAnalyzer`, `SprintRiskAssessor`, `SprintSuggestionService`; plus `prompts/` (versioned `{{var}}` templates served by the `PromptRegistry` — every AI prompt is registered there) |
+| `agent/` | `TaskCheckoutService`, `AgentContextService`, `WorkProductService`, `AgentBudgetService`, `AgentMetricsService`, `AgentReclaimScheduler` |
+| `context/` | `DependencyContextGenerator`, `CodeExampleGenerator`, `ContextualReferenceGenerator` |
+| `feature/` | `FeatureAnalysisService`, `FeaturePRDService`, `FeatureExpansionService`, `TaskLifecycleService` |
+| `validation/` | `ContextQualityValidator` |
+| `templates/` | `TemplateEngine`, `TemplateParser`, `TemplateValidator` |
+| `utils/` | `InputSanitizer`, `ErrorMapper`, `safeCall` |
 
 ### MCP Layer (`src/index.ts`)
 
-Model Context Protocol integration:
-- **Compound tool API** — 20 compound tools (169 actions) registered via `ToolRegistry`; each routes through `CompoundExecutor` to internal granular executors
+Model Context Protocol integration, on `@modelcontextprotocol/server` v2
+(2026-07-28 spec):
+
+- **Compound tool API** — <!-- count:tools -->21<!-- /count --> compound tools (<!-- count:actions -->195<!-- /count --> actions) registered via `ToolRegistry`; each routes by `action` to its executor in `compound/tools/<tool>/executor.ts`
 - **Progressive disclosure** — `discover_tools` meta-tool lets agents explore available actions and schemas at runtime
-- **Capability profiles** — `MCP_TOOL_GROUPS` env var controls which compound tools are exposed (default: `all`)
+- **Capability profiles** — the `MCP_TOOL_GROUPS` env var selects which compound tool **groups** are exposed (default: `all`); only `discover_tools` is always exposed
 - **Resources** — 6 registered resources (github://config, github://projects, github://sprints/current, github://milestones, github://agents, github://tools)
 - **Prompts** — 6 registered prompts for consistent AI interaction templates
-- Resource exposure
-- Request/response handling
-- Error formatting via `MCPErrorHandler`
-- **Graceful shutdown** — `GracefulShutdown` tracks in-flight requests, installs SIGTERM/SIGINT handlers, drains active work before exit
+- **Argument validation** — MCP v2 validates arguments against the declared `inputSchema` *before* the handler runs, so `ToolValidator` never sees a missing required field
+- **Error contract** — a tool that runs and fails returns `{ content, isError: true }` with a stable code in `_meta.error` so the model can see and recover from it: invalid arguments (field-level messages), GitHub API errors (`ToolValidator.mapGitHubError`: 401/403/404/422/rate-limit/5xx), and an exhausted agent budget (`BudgetExhausted`). A JSON-RPC error (`MethodNotFound`) is reserved for an unknown tool and protocol faults. See [ADR-007](adr/007-tool-error-contract.md)
+- **Request tracking and shutdown** — every tool call goes through one `dispatchTool` that carries the shutdown gate and in-flight tracking, then `ToolDispatcher`; `GracefulShutdown` tracks in-flight requests, installs SIGTERM/SIGINT handlers, drains active work, and flushes the audit log and telemetry before exit
+- **Contract versioning** — every tool advertises `_meta.schemaVersion` (all `1.0.0`, rolled up); a snapshot test fails when a tool's input schema changes without a version bump
+- **Idempotency and pagination** — create actions accept `idempotencyKey`; paged list actions accept `cursor` and return an additive `nextCursor` (see [TOOLS.md](TOOLS.md#cross-cutting-parameters))
+
+### Entry Points and Composition
+
+| File | Role |
+|------|------|
+| `src/index.ts` | Entry point — boots the `McpServer` and serves it over stdio via `serveStdio`, which negotiates the protocol revision per connection |
+| `src/container.ts` | tsyringe DI container — `configureContainer(auth, owner, repo)` registers the repository factory (`GitHubRepositoryFactory.fromAuth`), the services, and the components `index.ts` owns (`ResourceCache`, `FilePersistenceAdapter`, `GitHubWebhookHandler`, `EventStore`, `EventSubscriptionManager`, `GracefulShutdown`, `MutationAuditLog`, `TelemetryConfig`); `index.ts` resolves them and constructs none by hand. Tool executors are a documented exception (below) |
+| `src/env.ts` | Configuration resolution, secret chain, and startup validation against the *resolved* config |
+| `src/cli.ts` | Command-line flag parsing (`--token`, `--owner`, `--repo`, `--env-file`, `--verbose`); CLI flags override env vars |
 
 ## Bounded Contexts
 
@@ -367,25 +393,21 @@ The domain is organized into distinct bounded contexts, each with its own ubiqui
 │ AI → Issue | Enriching | AI services add metadata to Issues |
 │ AI → PRD | Generative | AI creates PRDs that spawn Issues |
 
-### Anti-Corruption Layer
+### Service Facade
 
-The `ProjectManagementService` facade acts as an anti-corruption layer between contexts:
-- Translates between context-specific language
-- Coordinates cross-context workflows
-- Prevents direct coupling between contexts
-
-Each context's services are independently testable and can evolve without affecting other contexts.
+`ProjectManagementService` is not an anti-corruption layer and does not coordinate cross-context workflows: it is a thin facade (typed getters only) so callers go straight to the owning service. Context boundaries are kept by the services themselves, each independently testable.
 
 ## Key Patterns
 
 ### Dependency Injection
 
-Uses `tsyringe` for IoC. A concrete `GitHubRepositoryFactory` is registered as a
-singleton instance; services receive it via `useFactory` registrations:
+Uses `tsyringe` for IoC. `configureContainer(auth, owner, repo)` builds the
+`GitHubRepositoryFactory` from the resolved credentials, registers it as an
+instance, and registers each service with a `useFactory`:
 
 ```typescript
 // src/container.ts
-const factory = new GitHubRepositoryFactory(token, owner, repo);
+const factory = GitHubRepositoryFactory.fromAuth(auth, owner, repo);
 container.registerInstance("GitHubRepositoryFactory", factory);
 
 container.register("IssueService", {
@@ -394,13 +416,28 @@ container.register("IssueService", {
 
 container.register("ProjectManagementService", {
   useFactory: (c) => new ProjectManagementService(
-    c.resolve("GitHubRepositoryFactory"),
     c.resolve("SubIssueService"),
     c.resolve("MilestoneService"),
-    // ... all extracted services
+    // ... the remaining feature services
   )
 });
 ```
+
+**Authentication.** Credentials come only from `resolveGitHubAuth()`
+(`infrastructure/github/auth/resolveGitHubAuth.ts`), which returns a
+`GitHubAuth` (`mode`, `source`, `octokitAuth()`, `getToken()`). Six tiers, first
+hit wins: a complete GitHub App config (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`,
+`GITHUB_APP_INSTALLATION_ID`, partial configurations fail) → `--token` →
+`$SECRETS_DIR/GITHUB_TOKEN` → `GITHUB_TOKEN` → stored OAuth token
+(`auth login`) → `gh auth token`. Repositories are built only through
+`GitHubRepositoryFactory.fromAuth(auth, owner, repo)`.
+See [ADR-008](adr/008-app-auth-precedence.md).
+
+**Documented exception — tool executors.** Executors in `infrastructure/tools/**`
+do not resolve from the container. They self-construct through the one shared
+factory (`createGitHubFactory()` in `tools/tool-factory.ts` / the
+`shared-services` accessor), which itself uses `resolveGitHubAuth()`. Do not add
+a second construction path. See [ADR-006](adr/006-composition-root-exception.md).
 
 ### Repository Pattern
 
@@ -436,29 +473,57 @@ class GitHubRepositoryFactory {
 
 ### Circuit Breaker
 
-Resilience for external APIs:
+Resilience for AI provider calls (`AIResiliencePolicy` wraps `CircuitBreakerService`
+with timeout and retry):
 
 ```typescript
-// Wraps GitHub API calls
-const result = await circuitBreaker.execute(() =>
-  this.octokit.projects.get({ project_id })
-);
+const result = await resiliencePolicy.execute(() => generateText({ model, prompt }));
 ```
 
-### Rate Limit Management
+### Request Execution and Rate-Limit Budgeting
 
-`RateLimitManager` (`infrastructure/github/`) tracks GitHub API rate-limit headers
-and provides pre-call checks. It caches rate-limit status with a 30 s TTL and
-exposes remaining quota so callers can back off before hitting 403s.
+Every GitHub call — REST and GraphQL, from the factory and from every repository
+— goes through one `GitHubRequestExecutor` (shared per Octokit instance). It
+gates each call on the shared `RateLimitManager` budget, runs the operation,
+retries retryable failures (up to 3 attempts) with GitHub-aware backoff, and
+converts terminal failures to structured errors. `RateLimitManager` tracks the
+GraphQL points budget and the REST budget separately, learns from response
+headers and the `rateLimit` field of GraphQL results, and waits for the reset
+(or throws `RateLimitError` when the wait would exceed its cap) once the
+remaining quota falls below `RATE_LIMIT_FLOOR` (default 100) — so the server backs
+off proactively instead of burning the budget and hitting a 403.
 
-### Structured Logging
+### Logging
 
-`StructuredLogger` (`infrastructure/logger/`) supports two output modes controlled
-by `LOG_FORMAT`:
-- `text` (default) — human-readable output via the existing `Logger`
-- `json` — newline-delimited JSON to stderr for machine consumption
+`ConsoleLogger` (`infrastructure/logger/`) writes to stderr (stdout is the MCP
+channel) and honors two settings:
+- `LOG_LEVEL` (`debug`, `info`, `warn`, `error`) — minimum level emitted
+- `LOG_FORMAT` — `text` (default, human-readable) or `json` (one JSON object per
+  line, carrying the active trace's `correlationId`)
 
-Log level is controlled by `LOG_LEVEL` (`debug`, `info`, `warn`, `error`).
+Output passes through `redactSecrets()`, which strips token/secret/password/apiKey/
+authorization-shaped keys and token-shaped substrings.
+
+### Observability
+
+- **Mutation audit log** — `MutationAuditLog` appends a redacted JSONL record of every
+  state-changing tool call (actor = agent id or `token`) to `AUDIT_LOG_PATH`
+  (default `.mcp-audit/mutations.jsonl`). On by default; `AUDIT_LOG_ENABLED=false` turns it off. The idempotency
+  store uses it to recover a replayed result that has aged out of memory.
+- **OpenTelemetry** — opt-in: set `OTEL_EXPORTER_OTLP_ENDPOINT` (and optionally
+  `OTEL_SERVICE_NAME`) and each dispatched call runs inside a `tool.<name>` span.
+  Unset, nothing is exported.
+- Both flush during graceful shutdown. See [ADR-010](adr/010-observability.md).
+
+### Idempotency and Pagination
+
+Create actions (`manage_issues` `create`/`add_sub_issue`/`create_draft`/`create_comment`,
+`manage_milestones` `create`, `manage_project` `create_field`, `manage_sprints` `create`)
+accept an `idempotencyKey`. `IdempotencyStore` fingerprints the request: a repeat with
+the same key and fingerprint within 24 h returns the first result flagged
+`replayed: true`; the same key with a different request is an error. Paged list
+actions accept `cursor` and add `nextCursor` beside the existing `pageInfo`. See
+[ADR-009](adr/009-idempotency-and-audit.md).
 
 ## Data Flow
 
@@ -467,26 +532,31 @@ MCP Client Request (e.g. manage_issues, action: "create")
        │
        ▼
 ┌─────────────────────┐
-│  Compound Tool      │  ← Validates action + input with Zod
-│  (CompoundExecutor)  │
+│  dispatchTool       │  ← shutdown gate, in-flight tracking
 └────────┬────────────┘
-         │  routes by action
          ▼
-┌─────────────────┐
-│  Granular        │  ← Internal executor (e.g. executeCreateIssue)
-│  Executor        │
-└────────┬────────┘
-         │
+┌─────────────────────┐
+│  ToolDispatcher     │  ← validate args (ToolValidator) → budget gate →
+│                     │    audited execution in an OTel span → budget debit
+└────────┬────────────┘
+         ▼
+┌─────────────────────┐
+│  Compound executor  │  ← routes by action (executeManageIssues …),
+│                     │    idempotencyKey / cursor handling
+└────────┬────────────┘
          ▼
 ┌─────────────────┐
 │    Service      │  ← Business logic
 └────────┬────────┘
-         │
          ▼
 ┌─────────────────┐
 │  Repository     │  ← Data access abstraction
 └────────┬────────┘
-         │
+         ▼
+┌─────────────────┐
+│ GitHubRequest-  │  ← rate-limit gate + retry
+│ Executor        │
+└────────┬────────┘
          ▼
 ┌─────────────────┐
 │  GitHub API     │  ← REST/GraphQL calls
@@ -518,6 +588,20 @@ Used for:
 - Backlog prioritisation
 - Confidence scoring
 
+### Prompts, Caching and Budgets
+
+- **`PromptRegistry`** (`services/ai/prompts/`) holds every AI prompt as a versioned
+  template with `{{var}}` placeholders; services render by id through
+  `defaultPromptRegistry`. Registering an existing id/version twice throws.
+- **`AIResponseCache`** is consumed by `TaskContextGenerationService` (TTL cache of AI
+  generation results; `metrics.cacheHit` reports a fully cached build).
+- **`TokenBudgetManager`** meters AI task generation per session (correlation id) against
+  `AI_SESSION_TOKEN_LIMIT` (0 = unlimited); an exhausted budget makes optional AI steps
+  fall back instead of throwing. It is **distinct from the per-agent budget**
+  (`AgentBudgetService`, `agent_manage set_budget`), which is debited once per tool call
+  by `ToolDispatcher` and can hard-stop AI tools with `BudgetExhausted`. See
+  [ADR-011](adr/011-prompt-registry-and-token-budgets.md).
+
 ## Configuration
 
 Environment-based configuration (`src/env.ts`), validated at startup by Zod schemas
@@ -528,9 +612,11 @@ secrets (`SECRETS_DIR`) override both.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `GITHUB_TOKEN` | — | GitHub API authentication |
+| `GITHUB_TOKEN` | — | Optional GitHub PAT; one of six credential-chain tiers (App, `--token`, secrets file, env, OAuth `auth login`, `gh`) |
 | `GITHUB_OWNER` | — | Repository owner |
 | `GITHUB_REPO` | — | Repository name |
+| `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_INSTALLATION_ID` | — | Optional GitHub App installation auth; outranks the PAT when all three are set |
+| `RATE_LIMIT_FLOOR` | `100` | Remaining GraphQL points below which calls back off proactively |
 
 **AI Providers** (at least one recommended for AI features)
 
@@ -543,12 +629,19 @@ secrets (`SECRETS_DIR`) override both.
 
 **AI Models**
 
+There are no built-in default models — you configure the models you use. A role
+with a key but no model is left unconfigured and the server warns instead of
+silently picking one.
+
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `AI_MAIN_MODEL` | `claude-3-5-sonnet-20241022` | Primary model for generation |
-| `AI_RESEARCH_MODEL` | `perplexity-llama-3.1-sonar-large-128k-online` | Research/online model |
-| `AI_FALLBACK_MODEL` | `gpt-4o` | Fallback when primary unavailable |
-| `AI_PRD_MODEL` | `claude-3-5-sonnet-20241022` | Model for PRD generation |
+| `AI_MAIN_MODEL` | _(none)_ | Primary model for general tasks |
+| `AI_RESEARCH_MODEL` | _(none)_ | Model for research/online tasks |
+| `AI_FALLBACK_MODEL` | _(none)_ | Fallback when primary unavailable |
+| `AI_PRD_MODEL` | _(none)_ | Model for PRD generation |
+
+Each role also accepts `AI_<ROLE>_PROVIDER`, `AI_<ROLE>_API_KEY` and
+`AI_<ROLE>_BASE_URL` for per-role provider, key and endpoint overrides.
 
 **AI Task Generation**
 
@@ -558,6 +651,7 @@ secrets (`SECRETS_DIR`) override both.
 | `DEFAULT_COMPLEXITY_THRESHOLD` | `7` | Complexity threshold (1–10) for sub-task creation |
 | `MAX_SUBTASK_DEPTH` | `3` | Max nesting depth for sub-tasks |
 | `AI_BATCH_SIZE` | `10` | Batch size for parallel AI operations |
+| `AI_SESSION_TOKEN_LIMIT` | `0` | Per-session token budget for AI task generation (0 = unlimited) |
 
 **Sync / Cache**
 
@@ -575,8 +669,11 @@ secrets (`SECRETS_DIR`) override both.
 |----------|---------|---------|
 | `WEBHOOK_SECRET` | `""` | Webhook HMAC secret |
 | `WEBHOOK_ALLOW_UNSIGNED` | `false` | Accept unsigned webhooks (dev only) |
-| `WEBHOOK_PORT` | `3001` | Webhook HTTP server port |
-| `WEBHOOK_TIMEOUT_MS` | `5000` | Webhook processing timeout |
+| `HTTP_PORT` | `3001` | HTTP server port |
+| `HTTP_HOST` | `127.0.0.1` | Interface the HTTP server binds (loopback by default) |
+| `EVENTS_AUTH_TOKEN` | — | Bearer token required on `/events/*` (503 when unset, unless `EVENTS_ALLOW_UNAUTHENTICATED=true`) |
+| `HTTP_TRUSTED_PROXIES` | — | Comma-separated proxy IPs whose `X-Forwarded-For` is trusted |
+| `HTTP_TIMEOUT_MS` | `5000` | HTTP socket timeout (streaming routes lift it) |
 | `SSE_ENABLED` | `true` | Enable Server-Sent Events endpoint |
 | `EVENT_RETENTION_DAYS` | `7` | Days to retain stored events |
 | `MAX_EVENTS_IN_MEMORY` | `1000` | Max events held in memory |
@@ -593,6 +690,8 @@ secrets (`SECRETS_DIR`) override both.
 |----------|---------|---------|
 | `LOG_FORMAT` | `text` | `text` or `json` — structured JSON logs to stderr |
 | `LOG_LEVEL` | `info` | Minimum log level: `debug`, `info`, `warn`, `error` |
+| `AUDIT_LOG_ENABLED` / `AUDIT_LOG_PATH` | `true` / `.mcp-audit/mutations.jsonl` | Append-only JSONL audit of state-changing tool calls |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_SERVICE_NAME` | — / `mcp-github-project-manager` | Opt-in OpenTelemetry tracing |
 
 **Enhanced Features**
 
@@ -617,58 +716,106 @@ See [CONFIGURATION.md](CONFIGURATION.md) for full details.
 ## Compound Tool Architecture
 
 The MCP server uses progressive disclosure to reduce tool-selection overhead
-for AI agents: 169 granular operations are grouped into 20 compound tools,
-each accepting an `action` parameter.
+for AI agents: <!-- count:actions -->195<!-- /count --> actions are grouped into <!-- count:tools -->21<!-- /count --> compound tools, each accepting
+an `action` parameter.
 
 ```
 MCP Client (Claude/Codex/Cursor)
-  │  sees only 20 compound tools
+  │  sees only <!-- count:tools -->21<!-- /count --> compound tools
   ▼
 ToolRegistry.getToolsForMCP()
-  │  returns compound tools filtered by MCP_TOOL_GROUPS
+  │  returns compound tools filtered by MCP_TOOL_GROUPS (by group name)
   ▼
-CompoundExecutor.execute(action, args)
-  │  validates action, routes to internal executor
+executeManageIssues / executeAnalytics / … (compound/tools/<tool>/executor.ts)
+  │  validates action, routes to the service layer
   ▼
-Existing execute* functions (unchanged)
+Services → repositories → GitHubRequestExecutor
 ```
+
+### Response contract and calling conventions
+
+The one home for how every compound tool is called and what it answers
+([ADR-013](adr/013-response-contract-v2.md), [ADR-015](adr/015-per-action-tool-specs.md)).
+`docs/TOOLS.md` links here and lists only the per-action parameters.
+
+**Calling conventions**
+
+- **Strict inputs.** Each action declares its own parameters (`z.strictObject`). An unknown
+  parameter, a missing required one or a mistyped one is refused before any handler runs, with
+  an `isError` result that names the field and lists the action's valid parameters. An unknown
+  `action` lists the tool's valid actions.
+- **Canonical ids.** A task id is the GitHub issue number as a digit string (`"42"`); `issue-42`
+  is rejected with the expected format, not normalised.
+- **Repository scope.** Repository-scoped actions take optional `owner` and `repo` (default: the
+  configured `GITHUB_OWNER`/`GITHUB_REPO`). A repository outside `GITHUB_REPO_ALLOWLIST` is
+  refused with `REPO_NOT_ALLOWED` before any request.
+- **Safe writes.** Destructive and bulk mutations take `dryRun: true` and answer with what would
+  change without changing it. AI actions that write to GitHub preview by default and write only
+  with `apply: true`. Creates accept an `idempotencyKey`. Nothing deletes or resets state that holds
+  a claim or an exhausted budget.
+- **Effects.** Every action declares `read`, `write` or `destructive`; read-only mode
+  (`MCP_READ_ONLY`), `MCP_DENY_ACTIONS` and the audit log use it. An action without a declared
+  effect counts as a write.
+
+**Response contract**
+
+- **`ListResult`** — every list action returns `{items, total?, pageInfo {hasMore, nextCursor?},
+  truncated, view}`. Paging is `limit` + opaque `cursor` (pass `pageInfo.nextCursor` back; a cursor
+  is valid only for the action that produced it). `truncated` means a cap cut the result; `hasMore`
+  means more pages exist. `view` is `summary` (default, curated fields) or `detail` (full entities).
+- **`ActionOutcome`** — mutating and stateful actions return `{ok, code?, state?, data?, failures?,
+  nextActions}`. `ok: false` always carries a stable `code` and the result is marked `isError`. A
+  batch with any failed target is `ok: false` with one `{target, reason}` per failure, never a silent
+  partial success. `get` actions return the entity itself and a missing entity is an error.
+- **`nextActions`** — recommended follow-up calls `{tool, args, effect, reason}`; `args` validate
+  against the target tool's schema, so an agent can issue them as given.
+- **Errors** — a tool that ran and failed returns `isError: true` with the stable code in
+  `_meta.error` (ADR-007); a JSON-RPC error is reserved for protocol faults. Every result carries
+  `_meta.schemaVersion`, the semver of the tool's input contract (`schema-version.ts`).
 
 ### Tool Groups
 
-| Compound Tool | Actions | Domain |
-|---------------|---------|--------|
-| `manage_project` | 37 | Project CRUD, fields, views, items, templates, linking |
-| `manage_issues` | 18 | Issue CRUD, comments, drafts, search, sub-issues |
-| `manage_prs` | 7 | PR CRUD, merge, reviews |
-| `manage_milestones` | 7 | Milestone CRUD, metrics, deadlines |
-| `manage_sprints` | 8 | Sprint planning, metrics, velocity |
-| `manage_labels` | 2 | Label CRUD |
-| `manage_automation` | 7 | Automation rules |
-| `manage_iterations` | 5 | Iteration field management |
-| `manage_events` | 3 | Event subscription, replay |
-| `manage_status_updates` | 3 | Project status updates |
-| `ai_generate` | 9 | PRD generation, task breakdown, traceability, task materialization |
-| `ai_analyze` | 8 | Issue enrichment, triage, duplicates |
-| `ai_plan` | 6 | Capacity, backlog, risk, roadmap |
-| `agent_work` | 12 | Agent registration, task lifecycle, review workflow |
-| `agent_manage` | 18 | Agent admin, budgets, work products, reclaim, metrics, PM coordination |
-| `discover_tools` | — | Runtime tool/action/schema discovery (meta-tool) |
+| Compound Tool | Actions | Group | Domain |
+|---------------|---------|-------|--------|
+| `manage_project` | 37 | `core` | Project CRUD (incl. close/reopen), fields, views, items, templates, linking, collaborators |
+| `manage_issues` | 22 | `core` | Issue CRUD, comments, drafts, search, sub-issues, blockers, issue types |
+| `manage_prs` | 7 | `core` | PR CRUD, merge, reviews |
+| `manage_milestones` | 7 | `core` | Milestone CRUD, metrics, deadlines |
+| `manage_sprints` | 13 | `core` | Sprints and project iterations: planning, metrics, items, config, delete (`dryRun` or `confirm: true`) |
+| `manage_labels` | 2 | `core` | Label CRUD |
+| `manage_automation` | 3 | `core` | Project workflows (list, get, delete) |
+| `manage_status_updates` | 3 | `core` | Project status updates |
+| `manage_branches` | 4 | `core` | Branch protection rules, branch listing |
+| `manage_releases` | 6 | `core` | Release CRUD, latest release |
+| `manage_workflows` | 6 | `core` | GitHub Actions workflows and runs |
+| `manage_events` | 3 | `events` | Event subscription, replay |
+| `ai_generate` | 10 | `ai` | PRDs as issues (draft, get, revise), task breakdown, traceability, task materialization |
+| `ai_analyze` | 8 | `ai` | Issue enrichment, triage, duplicates, label suggestions |
+| `ai_plan` | 7 | `ai` | Capacity, backlog, risk, roadmap |
+| `agent_work` | 13 | `agents` | Agent registration, task lifecycle, review workflow, own state |
+| `agent_manage` | 24 | `agents` | Agent admin, budgets, work products, claims, reclaim, assignment, convergence, Copilot worker |
+| `system` | 5 | `system` | Health check, doctor, audit query, team policy (read and update) |
+| `discover_tools` | — | `system` | Runtime tool/action/schema discovery (meta-tool) |
+| `analytics` | 10 | `core` | Read-only velocity, burndown, cycle time, throughput, project summary and role briefs (milestone / sprint health, release readiness, status draft, sprint plan preview) |
+| `insights` | 5 | `core` | Ranked attention per role with evidence and ready-to-send next calls; role-scoped ack/snooze |
 
 ### Capability Profiles
 
-The `MCP_TOOL_GROUPS` environment variable controls which compound tools are
-exposed to MCP clients. This enables tailored profiles for different use cases:
+The `MCP_TOOL_GROUPS` environment variable selects which compound tool
+**groups** are exposed to MCP clients. It filters by group name, not by tool
+name — a tool name in this variable exposes nothing.
 
 | Profile | `MCP_TOOL_GROUPS` value | Use case |
 |---------|------------------------|----------|
-| Full (default) | `all` | All 20 tools exposed |
+| Full (default) | `all` | All <!-- count:tools -->21<!-- /count --> tools exposed |
 | Project management | `core` | CRUD-only agents |
 | AI-powered | `core,ai` | Planning and analysis agents |
 | Agent orchestration | `agents` | Autonomous task agents |
 | Minimal | `core,events` | Simple issue/PR bots with event tracking |
 
 `discover_tools` is always available regardless of `MCP_TOOL_GROUPS` setting,
-allowing agents to introspect available capabilities at runtime.
+allowing agents to introspect available capabilities at runtime. Every other
+tool — including `system` — is subject to the filter.
 
 ## Agent Orchestration Layer
 
@@ -684,12 +831,15 @@ GitHub project without human dispatch. All state is stored natively in GitHub
 │  agent_work:   register · checkout_task · release_task ·            │
 │                complete_task · heartbeat · check_work_status ·      │
 │                get_task_context · submit_for_review ·               │
-│                approve_task · reject_task                           │
+│                approve_task · reject_task ·                         │
+│                validate_work_product · get_handoff_context          │
 │  agent_manage: list · deregister · get_activity ·                   │
 │                submit_work_product · get_budget · set_budget ·      │
 │                reclaim_stale · record_usage · get_metrics ·         │
 │                setup_fields · assign_task · get_swarm_status ·      │
-│                rebalance_workload                                   │
+│                rebalance_workload · decompose_task · smart_assign · │
+│                converge_project · converge_until_done ·              │
+│                cleanup_registry                                     │
 └───────────────────────────┬─────────────────────────────────────────┘
                             │
 ┌───────────────────────────▼─────────────────────────────────────────┐
@@ -709,25 +859,25 @@ GitHub project without human dispatch. All state is stored natively in GitHub
 │  ┌────────────┐ ┌──────────────────┐ ┌───────────────────────────┐  │
 │  │ AgentStore │ │ WorkProductStore │ │ ProjectFieldSetup         │  │
 │  │ registry   │ │ issue comments   │ │ custom field provisioning │  │
-│  │ (JSON in   │ │ with markers     │ │ (agent_claimed_by, etc.)  │  │
-│  │ pinned     │ └──────────────────┘ └───────────────────────────┘  │
-│  │ issue)     │                                                     │
+│  │ (file on   │ │ with markers     │ │ (agent_claimed_by, etc.)  │  │
+│  │ a branch,  │ └──────────────────┘ └───────────────────────────┘  │
+│  │ sha CAS)   │                                                     │
 │  └────────────┘                                                     │
 └───────────────────────────┬─────────────────────────────────────────┘
                             │
 ┌───────────────────────────▼─────────────────────────────────────────┐
 │                  GitHub-Native Storage                               │
-│  • Agent registry → issue body (label: agent-registry)              │
+│  • Agent registry → registry.json on the agent-registry branch (CAS)│
 │  • Task claims    → project custom fields (SINGLE_SELECT / TEXT)    │
 │  • Work products  → structured issue comments (JSON marker blocks)  │
 │  • Budgets        → agent registry metadata                         │
-│  • Heartbeats     → agent lastHeartbeat timestamp                   │
+│  • Heartbeats     → item agent_heartbeat_at (hot) / lastHeartbeat   │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
 ### GitHub-Native Data Model
 
-The orchestration layer uses five custom project fields (auto-provisioned by
+The orchestration layer uses seven custom project fields (auto-provisioned by
 `ProjectFieldSetup`):
 
 | Field | Type | Purpose |
@@ -737,11 +887,86 @@ The orchestration layer uses five custom project fields (auto-provisioned by
 | `agent_status` | SINGLE_SELECT | Task status: `unclaimed`, `in_progress`, `review`, `blocked`, `completed` |
 | `agent_work_branch` | TEXT | Git branch name the agent is working on |
 | `agent_pr_number` | TEXT | Pull request number for the submitted work |
+| `agent_heartbeat_at` | TEXT | ISO 8601 timestamp of the last heartbeat on the claimed item (hot state) |
+| `agent_progress` | TEXT | 0-100 progress of the claimed item as last reported |
 
-Agent records are stored as a JSON array in the body of a pinned issue
-labeled `agent-registry`. Work products are stored as structured issue
-comments with a `<!-- agent-work-product: -->` HTML comment marker for
+Agent records are stored as one file, `registry.json`, on a dedicated orphan
+branch `agent-registry` (`AGENT_REGISTRY_BRANCH` / `AGENT_REGISTRY_FILE`),
+written through the GitHub Contents API. Work products are stored as structured
+issue comments with a `<!-- agent-work-product: -->` HTML comment marker for
 machine-parseable retrieval.
+
+### State-of-record map
+
+One home per fact. Decision state lives on GitHub and is safe to share between server instances; two kinds of per-instance log stay local on purpose.
+
+| State | Where it lives | Written with |
+|-------|----------------|--------------|
+| Agents, budgets, heartbeats of record | `registry.json` on the `agent-registry` branch | Contents API, blob-sha compare-and-swap |
+| Task claims (the arbiter; the board is its projection) | `claims.json` on the `agent-registry` branch | sha CAS |
+| Unpaid budget debits | `unpaid-debits.json` on the `agent-registry` branch | sha CAS |
+| Insight ack / snooze / first-seen | `insights/state.json` on the `agent-registry` branch | sha CAS |
+| Insight push baseline (what was last pushed per role) | `insights/push-baseline.json` on the `agent-registry` branch | sha CAS |
+| Team policy: stale thresholds, work-loop gates ([ADR-021](adr/021-team-process-policy-on-the-registry-branch.md)) | `ops/policy.json` on the `agent-registry` branch | sha CAS (`system update_policy`) |
+| Task status, claim fields, heartbeat, progress | Project item fields (`agent_*`) | GraphQL |
+| Work products, rejection feedback, audit comments | Structured issue comments | REST |
+| Idempotency keys of `manage_issues create` | Hidden marker in the created issue body, looked up before create | REST |
+| Sprint goals | Project status update dated to the sprint | GraphQL |
+| Event history | Per-instance `events-<date>.jsonl` files | Single serialized writer |
+| Mutation audit log | Per-instance JSONL file | Single serialized writer |
+
+**Single-writer deployment.** The event history and the audit log are per-instance logs, not GitHub state: events are a high-volume stream and the audit log records what this process did. Run one server process per event/audit directory; a second instance sees only its own webhooks and audit rows. Everything above them in the table is shared safely through GitHub.
+
+**Why a file on a branch, not an issue body.** An issue body is last-write-wins:
+two writers could both read the registry, both write, and both succeed while one
+registration silently vanished (an agent registered and was "not found" a moment
+later). `PUT /contents` is a compare-and-swap — the request carries the blob sha
+that was read and GitHub answers **409** when the file changed since — so a lost
+update is impossible by construction. `AgentStore.mutateAgents` reads the file
+and its sha, applies the mutation, and writes with that sha; on a conflict it
+re-reads, re-applies the mutation on the fresh list and retries with jittered
+exponential backoff (50 attempts by default). Exhaustion **throws**; a mutation
+that changes nothing writes nothing. Two writers of the same agent end with the
+record that was committed last, whole — never a mix of the two.
+
+**Evidence behind the design (live GitHub API).** Eight parallel `PUT`s carrying
+the same sha: exactly one 200, six 409s (the eighth never reached GitHub — a
+local DNS failure). Reading
+`getContent(ref=agent-registry)` right after a write returned the written sha in
+25 of 25 cycles (and `git.getRef` the new commit in 25 of 25), so a registration
+is visible to the very next read from any process and the plain branch-name read
+is used. An empty repository (no commits) is refused with an explanatory error:
+the Git Data API cannot bootstrap a branch there, and a Contents API write would
+turn the registry branch into the default branch.
+
+**Bootstrap and one-time migration.** The first access creates the branch (blob,
+tree, parentless commit, then `git.createRef`); `createRef` is the arbiter, so
+two processes racing to bootstrap yield one branch (the loser gets 422
+"Reference already exists" and re-reads). When a legacy registry issue (title
+`Agent Registry`, or label `agent-registry`) exists, its agents are imported into
+the new branch — duplicate issues folded with the record written last winning,
+a corrupt canonical body failing closed, a corrupt duplicate skipped — and each
+imported issue's body is rewritten to a human-readable pointer to
+`agent-registry:registry.json` (not JSON, so it is never imported again). The
+issue itself is kept. `AgentStore.registryExists()` stays read-only: true when
+the branch exists or a legacy registry issue is still waiting to be migrated.
+
+**Permissions.** Registry writes need the `contents: write` permission, and no
+branch ruleset or protection may block the `agent-registry` branch. A rejected
+write raises an error naming the branch and the permission.
+
+**Native GitHub primitives, not emulations.** The orchestration layer uses
+GitHub's own models wherever they exist: the "blocked by" relation is the
+`Issue.blockedBy` / `Issue.blocking` edge (written with `addBlockedBy` /
+`removeBlockedBy`) instead of a `blocked-by:#N` label; the issue kind is the
+`Issue.issueType` written with `updateIssueIssueType` instead of a `type:`
+label; a task's board membership is `Issue.projectItems(includeArchived: true)`,
+which is how a task that is already claimed on another board is recognised; a
+project's access is `updateProjectV2Collaborators`; and a claiming pool is a
+project view (`ProjectV2View.filter` / `sortByFields`), whose order the claim
+path follows. The label emulations remain the fallback for a deployment whose
+schema does not know the native field, so a board wired up before the native
+API existed keeps working.
 
 ### Autonomous Loop
 
@@ -759,7 +984,7 @@ checkout_task ──── strategy-driven selection (priority/age/skills/deadli
     │
     ▼
 work loop ────── agent_heartbeat (every N minutes)
-    │              └── heartbeat history retained (last 50); stale detection after 30 min
+    │              └── beat stored on the claimed item (hot); registry only on cold change; stale after 30 min
     │
     ▼
 submit_work_product ─── structured comment on issue
@@ -803,4 +1028,4 @@ All types are defined in `src/domain/agent-orchestration-types.ts`:
 
 ---
 
-*Last updated: 2026-08-08 (bounded contexts documented)*
+*Last updated: 2026-11-02 — reconciled against the code after the remediation (auth precedence, request executor, error contract, idempotency, audit log, OTel, analytics tool).*

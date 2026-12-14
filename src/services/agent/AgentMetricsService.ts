@@ -3,14 +3,14 @@ import type {
   AgentMetrics,
   WorkProduct,
 } from "../../domain/agent-orchestration-types";
-import {
-  DEFAULT_HEARTBEAT_TIMEOUT_MINUTES,
-  WORK_PRODUCT_MARKER,
-} from "../../domain/agent-orchestration-types";
+import { DEFAULT_HEARTBEAT_TIMEOUT_MINUTES } from "../../domain/agent-orchestration-types";
 import type { AgentStore } from "../../infrastructure/agent/AgentStore";
-import type { WorkProductStore } from "../../infrastructure/agent/WorkProductStore";
+import { ItemHeartbeatStore } from "../../infrastructure/agent/ItemHeartbeatStore";
+import { WorkProductStore } from "../../infrastructure/agent/WorkProductStore";
 import type { GitHubRepositoryFactory } from "../../infrastructure/github/GitHubRepositoryFactory";
 import { safeCall } from "../utils/safeCall";
+import { AgentHeartbeatResolver } from "./AgentHeartbeatResolver";
+import { isAgentStale, isBudgetExhausted, staleThresholdMs } from "./AgentStaleness";
 
 /**
  * Computes agent orchestration metrics: throughput, cycle time, budget burn,
@@ -22,12 +22,13 @@ import { safeCall } from "../utils/safeCall";
 export class AgentMetricsService {
   private readonly factory: GitHubRepositoryFactory;
   private readonly agentStore: AgentStore;
-  private readonly workProductStore: WorkProductStore;
+  private readonly heartbeatResolver: AgentHeartbeatResolver;
 
   private static readonly CACHE_TTL_MS = 5 * 60_000; // 5 minutes
   private workProductCache: {
     data: {
       completedByAgent: Map<string, number>;
+      completedTodayByAgent: Map<string, number>;
       cycleTimesByAgent: Map<string, number[]>;
       isTruncated: boolean;
     } | null;
@@ -37,11 +38,11 @@ export class AgentMetricsService {
   constructor(
     factory: GitHubRepositoryFactory,
     agentStore: AgentStore,
-    workProductStore: WorkProductStore
+    _workProductStore: WorkProductStore
   ) {
     this.factory = factory;
     this.agentStore = agentStore;
-    this.workProductStore = workProductStore;
+    this.heartbeatResolver = new AgentHeartbeatResolver(new ItemHeartbeatStore(factory));
   }
 
   /** Compute aggregate + per-agent metrics. */
@@ -51,16 +52,17 @@ export class AgentMetricsService {
     return safeCall(async () => {
       const agents = await this.agentStore.listAgents();
       const now = Date.now();
-      const staleMs = staleAfterMinutes * 60_000;
+      const staleMs = staleThresholdMs(staleAfterMinutes);
 
-      // Gather completed work products per agent for cycle-time estimation.
-      // True claim→completion duration isn't persisted per work product, so
-      // we approximate cycle time as submission-recentcy (now − submittedAt).
-      // A single bounded issue scan collects products for ALL agents at once
+      // Gather work products per agent. Cycle time is claim → submission, read
+      // from the claim time each work product recorded when it was submitted.
+      // A single bounded comment scan collects products for ALL agents at once
       // (no per-agent re-scan of the repo).
-      const { completedByAgent, cycleTimesByAgent, isTruncated } =
+      const { completedByAgent, completedTodayByAgent, cycleTimesByAgent, isTruncated } =
         await this.collectAllAgentWorkProducts();
 
+      // Working agents beat onto their claimed item, idle ones into the registry.
+      const heartbeats = await this.heartbeatResolver.resolve(agents);
       let totalTasksInProgress = 0;
       let totalTasksCompleted = 0;
       let totalTokensBudget = 0;
@@ -70,17 +72,15 @@ export class AgentMetricsService {
       let activeAgents = 0;
 
       const entries: AgentMetricEntry[] = agents.map((agent) => {
-        const lastHb = agent.lastHeartbeat ? new Date(agent.lastHeartbeat).getTime() : undefined;
-        const isStale = lastHb != null && now - lastHb > staleMs;
+        const latest = heartbeats.get(agent.id)?.lastHeartbeat;
+        const isStale = isAgentStale(agent, now, staleMs, latest);
         const budget = agent.budget;
-        const isExhausted =
-          agent.status === "budget_exhausted" ||
-          (budget?.hardStop === true && budget.usedTokens >= budget.totalTokens);
+        const isExhausted = isBudgetExhausted(agent);
 
         const completed = completedByAgent.get(agent.id) ?? 0;
         const durations = cycleTimesByAgent.get(agent.id) ?? [];
-        // Approximate: average minutes since last submission(s).
-        // Not a true claim→completion cycle time (that data is not persisted).
+        // Only work products that recorded a claim time contribute; products
+        // from before claim times were stamped are left out, never guessed.
         const avgCycle =
           durations.length > 0
             ? Math.round(durations.reduce((s, d) => s + d, 0) / durations.length / 60_000)
@@ -107,6 +107,7 @@ export class AgentMetricsService {
           role: agent.role,
           status: agent.status,
           tasksCompleted: completed,
+          completedToday: completedTodayByAgent.get(agent.id) ?? 0,
           tasksInProgress: agent.currentTaskId ? 1 : 0,
           currentTaskId: agent.currentTaskId,
           currentTaskTitle: agent.currentTaskTitle,
@@ -134,6 +135,11 @@ export class AgentMetricsService {
     });
   }
 
+  /** Work products each agent submitted since 00:00 UTC today (same scan window as `getMetrics`). */
+  async getCompletedToday(): Promise<Map<string, number>> {
+    return (await this.collectAllAgentWorkProducts()).completedTodayByAgent;
+  }
+
   /** Clear the work-product cache (useful for testing). */
   clearCache(): void {
     this.workProductCache = { data: null, fetchedAt: 0 };
@@ -147,6 +153,7 @@ export class AgentMetricsService {
    */
   private async collectAllAgentWorkProducts(): Promise<{
     completedByAgent: Map<string, number>;
+    completedTodayByAgent: Map<string, number>;
     cycleTimesByAgent: Map<string, number[]>;
     isTruncated: boolean;
   }> {
@@ -180,11 +187,11 @@ export class AgentMetricsService {
 
       for (const comment of comments) {
         const body = comment.body;
-        if (!body || !body.includes(WORK_PRODUCT_MARKER)) continue;
+        if (!body) continue;
         // Work products are submitted on task issues, not PR conversations.
         if (comment.html_url?.includes("/pull/")) continue;
 
-        const product = this.parseWorkProductComment(body);
+        const product = WorkProductStore.parseCommentBody(body);
         if (!product?.agentId) continue;
 
         const bucket = productsByAgent.get(product.agentId) ?? [];
@@ -195,41 +202,32 @@ export class AgentMetricsService {
       /* metrics are best-effort */
     }
 
+    const startOfTodayUtc = new Date(now);
+    startOfTodayUtc.setUTCHours(0, 0, 0, 0);
+
     const completedByAgent = new Map<string, number>();
+    const completedTodayByAgent = new Map<string, number>();
     const cycleTimesByAgent = new Map<string, number[]>();
     for (const [agentId, products] of productsByAgent) {
       completedByAgent.set(agentId, products.length);
+      completedTodayByAgent.set(
+        agentId,
+        products.filter((p) => new Date(p.submittedAt).getTime() >= startOfTodayUtc.getTime())
+          .length
+      );
       const durations = products
-        .map((p) => (p.submittedAt ? now - new Date(p.submittedAt).getTime() : null))
-        .filter((d): d is number => d != null && d >= 0)
+        .map((p) =>
+          p.claimedAt ? new Date(p.submittedAt).getTime() - new Date(p.claimedAt).getTime() : null
+        )
+        .filter((d): d is number => d != null && Number.isFinite(d) && d >= 0)
         .slice(0, 50);
       if (durations.length > 0) {
         cycleTimesByAgent.set(agentId, durations);
       }
     }
 
-    const result = { completedByAgent, cycleTimesByAgent, isTruncated };
+    const result = { completedByAgent, completedTodayByAgent, cycleTimesByAgent, isTruncated };
     this.workProductCache = { data: result, fetchedAt: Date.now() };
     return result;
-  }
-
-  /**
-   * Parse a work-product comment body: the structured JSON payload trails
-   * a hidden `<!-- agent-work-product: ... -->` marker (see WorkProductStore).
-   */
-  private parseWorkProductComment(body: string): WorkProduct | null {
-    const markerIdx = body.indexOf(WORK_PRODUCT_MARKER);
-    if (markerIdx < 0) return null;
-
-    const jsonStart = markerIdx + WORK_PRODUCT_MARKER.length;
-    const endIdx = body.indexOf("-->", jsonStart);
-    if (endIdx < 0) return null;
-
-    const jsonStr = body.substring(jsonStart, endIdx).trim();
-    try {
-      return JSON.parse(jsonStr) as WorkProduct;
-    } catch {
-      return null;
-    }
   }
 }

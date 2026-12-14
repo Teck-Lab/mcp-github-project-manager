@@ -1,14 +1,23 @@
-import { generateObject } from "ai";
+import { generateText, Output } from "ai";
 import { z } from "zod";
-import { type PRDDocument, type TaskComplexity, TaskPriority } from "../../domain/ai-types.js";
-import { type ILogger, Logger } from "../../infrastructure/logger";
-import { AIServiceFactory } from "../ai/AIServiceFactory.js";
-import {
-  FEATURE_PROMPT_CONFIGS,
-  formatFeaturePrompt,
-} from "../ai/prompts/FeatureAdditionPrompts.js";
+import { type PRDDocument, type TaskComplexity, TaskPriority } from "../../domain/ai-types";
+import { getLogger, type ILogger } from "../../infrastructure/logger";
+import { AIServiceFactory } from "../ai/AIServiceFactory";
+import { defaultPromptRegistry } from "../ai/prompts";
+import { FEATURE_PROMPT_CONFIGS } from "../ai/prompts/FeatureAdditionPrompts";
 import { InputSanitizer } from "../utils/InputSanitizer";
 import { safeCall } from "../utils/safeCall";
+
+/** Structured outcome of a feature-request analysis. */
+export interface FeatureAnalysisResult {
+  analysis: string;
+  recommendation: "approve" | "reject" | "modify";
+  priority: TaskPriority;
+  complexity: TaskComplexity;
+  estimatedEffort: number;
+  risks: string[];
+  dependencies: string[];
+}
 
 /**
  * AI-powered analysis of feature requests.
@@ -25,11 +34,11 @@ export class FeatureAnalysisService {
    * @param aiFactory - AI service factory for model access. When omitted (DI mode),
    *   defaults to the global singleton via `AIServiceFactory.getInstance()`.
    * @param logger - Logger instance for diagnostics. When omitted, defaults to
-   *   the global singleton via `Logger.getInstance()`.
+   *   a prefixed console logger via `getLogger()`.
    */
   constructor(aiFactory?: AIServiceFactory, logger?: ILogger) {
     this.aiFactory = aiFactory ?? AIServiceFactory.getInstance();
-    this.logger = logger ?? Logger.getInstance();
+    this.logger = logger ?? getLogger("FeatureAnalysisService");
   }
 
   /**
@@ -39,19 +48,11 @@ export class FeatureAnalysisService {
     featureIdea: string;
     description: string;
     existingPRD?: PRDDocument;
-    projectState?: any;
+    projectState?: Record<string, unknown>;
     businessJustification?: string;
     targetUsers?: string[];
     requestedBy: string;
-  }): Promise<{
-    analysis: string;
-    recommendation: "approve" | "reject" | "modify";
-    priority: TaskPriority;
-    complexity: TaskComplexity;
-    estimatedEffort: number;
-    risks: string[];
-    dependencies: string[];
-  }> {
+  }): Promise<FeatureAnalysisResult> {
     const FeatureAnalysisSchema = z.object({
       analysis: z.string().describe("Full analysis text"),
       recommendation: z.enum(["approve", "reject", "modify"]),
@@ -69,11 +70,11 @@ export class FeatureAnalysisService {
       if (!model) {
         this.logger.error("Feature analysis failed: AI service is not available");
         throw new Error(
-          "AI service is not available. Please configure at least one AI provider (ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY, or PERPLEXITY_API_KEY)."
+          "AI service is not available. Please configure at least one AI provider (ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY, PERPLEXITY_API_KEY, or GOOGLE_VERTEX_PROJECT with Application Default Credentials)."
         );
       }
 
-      const prompt = formatFeaturePrompt(config.userPrompt, {
+      const prompt = defaultPromptRegistry.render(config.userPromptId, {
         featureIdea: InputSanitizer.sanitizeText(params.featureIdea),
         description: InputSanitizer.sanitizeIssueContent(params.description),
         existingPRD: params.existingPRD
@@ -88,23 +89,23 @@ export class FeatureAnalysisService {
         targetUsers: params.targetUsers?.join(", ") || "General users",
       });
 
-      const result = await generateObject({
+      const result = await generateText({
         model,
-        system: config.systemPrompt,
+        instructions: defaultPromptRegistry.render(config.systemPromptId),
         prompt,
-        schema: FeatureAnalysisSchema,
+        output: Output.object({ schema: FeatureAnalysisSchema }),
         maxOutputTokens: config.maxTokens,
         temperature: config.temperature,
       });
 
       return {
-        analysis: result.object.analysis,
-        recommendation: result.object.recommendation,
-        priority: this.mapPriority(result.object.priority),
-        complexity: result.object.complexity as TaskComplexity,
-        estimatedEffort: result.object.estimatedEffort,
-        risks: result.object.risks,
-        dependencies: result.object.dependencies,
+        analysis: result.output.analysis,
+        recommendation: result.output.recommendation,
+        priority: this.mapPriority(result.output.priority),
+        complexity: result.output.complexity as TaskComplexity,
+        estimatedEffort: result.output.estimatedEffort,
+        risks: result.output.risks,
+        dependencies: result.output.dependencies,
       };
     });
   }

@@ -2,7 +2,25 @@ import { join, resolve } from "node:path";
 import * as dotenv from "dotenv";
 import { parseCommandLineArgs } from "./cli";
 import { validateConfig, validateConfigWarnings } from "./domain/config-schema";
-import { createDefaultSecretResolver } from "./infrastructure/secrets/SecretProvider";
+import type { RepoAllowList } from "./domain/repo-ref";
+import { RepoAllowListSchema } from "./domain/repo-ref";
+import { readGitHubAppCredentials } from "./infrastructure/github/auth/appCredentials";
+import type { GitHubAppCredentials } from "./infrastructure/github/auth/credentials";
+import { GhTokenSource } from "./infrastructure/github/auth/gh/GhTokenSource";
+import type { ConfiguredGitHubToken } from "./infrastructure/github/auth/selectGitHubAuth";
+import { redactSecretPatterns } from "./infrastructure/logger/redaction";
+import {
+  createDefaultSecretResolver,
+  isGhCliFallbackAllowed,
+  readSecretFromTier,
+  resolveSecretWithSource,
+} from "./infrastructure/secrets/SecretProvider";
+import {
+  DEFAULT_TOOL_PRESET,
+  parseToolPreset,
+  TOOL_PRESETS,
+  type ToolPreset,
+} from "./infrastructure/tools/compound/tool-presets";
 
 // Parse command line arguments only if not in test environment
 const cliOptions =
@@ -34,7 +52,6 @@ const secretResolver = createDefaultSecretResolver();
  * SECRETS_DIR file → environment variable).
  */
 const RESOLVED_CONFIG_KEYS = [
-  "GITHUB_TOKEN",
   "GITHUB_OWNER",
   "GITHUB_REPO",
   "GITHUB_APP_ID",
@@ -48,7 +65,10 @@ const RESOLVED_CONFIG_KEYS = [
   "AI_RESEARCH_API_KEY",
   "AI_FALLBACK_API_KEY",
   "AI_PRD_API_KEY",
+  "AI_EMBEDDING_API_KEY",
+  "GOOGLE_VERTEX_PROJECT",
   "WEBHOOK_SECRET",
+  "EVENTS_AUTH_TOKEN",
 ] as const;
 
 /**
@@ -68,7 +88,6 @@ function buildResolvedEnv(): Record<string, string | undefined> {
     }
   }
   // CLI flags outrank both file-mounted secrets and environment variables.
-  if (cliOptions.token) resolved.GITHUB_TOKEN = cliOptions.token;
   if (cliOptions.owner) resolved.GITHUB_OWNER = cliOptions.owner;
   if (cliOptions.repo) resolved.GITHUB_REPO = cliOptions.repo;
   return resolved;
@@ -80,11 +99,11 @@ if (process.env.NODE_ENV !== "test") {
   try {
     validateConfig(resolvedEnv);
   } catch (error) {
-    process.stderr.write(`[CONFIG] ${(error as Error).message}\n`);
+    process.stderr.write(`[CONFIG] ${redactSecretPatterns((error as Error).message)}\n`);
     process.exit(1);
   }
   for (const w of validateConfigWarnings(resolvedEnv)) {
-    process.stderr.write(`[CONFIG WARNING] ${w}\n`);
+    process.stderr.write(`[CONFIG WARNING] ${redactSecretPatterns(w)}\n`);
   }
 }
 
@@ -181,11 +200,6 @@ export function getNumericConfigValue(name: string, defaultValue: number): numbe
 // so live E2E suites that spawn the server as a subprocess can pass real credentials.
 const isTestEnv = process.env.NODE_ENV === "test";
 const isRealE2E = process.env.E2E_REAL_API === "true";
-export const GITHUB_TOKEN = isTestEnv
-  ? isRealE2E
-    ? process.env.GITHUB_TOKEN || "test-token"
-    : "test-token"
-  : getConfigValue("GITHUB_TOKEN", cliOptions.token);
 export const GITHUB_OWNER = isTestEnv
   ? isRealE2E
     ? process.env.GITHUB_OWNER || "test-owner"
@@ -197,6 +211,63 @@ export const GITHUB_REPO = isTestEnv
     : "test-repo"
   : getConfigValue("GITHUB_REPO", cliOptions.repo);
 
+/**
+ * Extra repositories a call may target besides the configured one:
+ * `GITHUB_REPO_ALLOWLIST`, comma-separated `owner/repo` or `owner/*` entries.
+ * Read fresh each call. Unset = only the configured repository. A malformed
+ * entry throws, naming the setting, rather than silently widening or narrowing access.
+ */
+export function getRepoAllowList(): RepoAllowList {
+  const raw = getOptionalConfigValue("GITHUB_REPO_ALLOWLIST", "");
+  const entries = raw
+    .split(",")
+    .map((e) => e.trim())
+    .filter(Boolean);
+  const parsed = RepoAllowListSchema.safeParse(entries);
+  if (!parsed.success) {
+    throw new Error(
+      `GITHUB_REPO_ALLOWLIST is invalid: ${parsed.error.issues.map((i) => i.message).join("; ")}. Use comma-separated 'owner/repo' or 'owner/*' entries.`
+    );
+  }
+  return parsed.data;
+}
+
+// GitHub credential inputs. The credential itself is never exported as a module
+// constant: it is resolved on demand by `resolveGitHubAuth()` so a token rotated
+// on disk or an `auth login` performed after start is picked up. These accessors
+// expose the individual tiers so the resolver can report the true source.
+
+/** The `--token` CLI flag, when supplied. */
+export function getCliGitHubToken(): string | undefined {
+  return cliOptions.token || undefined;
+}
+
+/**
+ * The tier currently supplying `GITHUB_TOKEN` (`SECRETS_DIR` file, then env var).
+ * Its `read()` goes back to that tier on every call, so rotation is observed.
+ */
+export function getConfiguredGitHubToken(): ConfiguredGitHubToken | undefined {
+  const found = resolveSecretWithSource("GITHUB_TOKEN");
+  if (!found) return undefined;
+  const { source } = found;
+  return { source, read: () => readSecretFromTier("GITHUB_TOKEN", source) };
+}
+
+/** The gh account to read the token of (`GH_CLI_USER`); unset = gh's active account. */
+export function getGhCliUser(): string | undefined {
+  return getOptionalConfigValue("GH_CLI_USER", "") || undefined;
+}
+
+const ghTokenSource = new GhTokenSource({ user: getGhCliUser });
+
+/**
+ * The GitHub CLI token source (60 s TTL, re-read on a 401), or undefined when
+ * the fallback is disabled (GH_CLI_TOKEN_FALLBACK=false, NODE_ENV=test).
+ */
+export function getGhCliTokenSource(): GhTokenSource | undefined {
+  return isGhCliFallbackAllowed() ? ghTokenSource : undefined;
+}
+
 // GitHub App installation auth (optional). When all three are present the
 // server authenticates as the App installation instead of using a PAT.
 // A PAT remains the default and documented path.
@@ -204,22 +275,9 @@ export const GITHUB_APP_ID = getOptionalConfigValue("GITHUB_APP_ID", "");
 export const GITHUB_APP_PRIVATE_KEY = getOptionalConfigValue("GITHUB_APP_PRIVATE_KEY", "");
 export const GITHUB_APP_INSTALLATION_ID = getOptionalConfigValue("GITHUB_APP_INSTALLATION_ID", "");
 
-/**
- * GitHub App credentials, or undefined when the App is not fully configured.
- * All three values are required — a partial configuration falls back to the PAT
- * rather than failing, so a half-set env cannot lock the server out.
- */
-export function getGitHubAppCredentials():
-  | { appId: string; privateKey: string; installationId: string }
-  | undefined {
-  const appId = getOptionalConfigValue("GITHUB_APP_ID", "");
-  const privateKey = getOptionalConfigValue("GITHUB_APP_PRIVATE_KEY", "");
-  const installationId = getOptionalConfigValue("GITHUB_APP_INSTALLATION_ID", "");
-  if (!appId || !privateKey || !installationId) {
-    return undefined;
-  }
-  // Private keys are commonly supplied with literal \n escapes in env vars.
-  return { appId, privateKey: privateKey.replace(/\\n/g, "\n"), installationId };
+/** GitHub App credentials, or undefined when optional and unconfigured. */
+export function getGitHubAppCredentials(): GitHubAppCredentials | undefined {
+  return readGitHubAppCredentials((name) => getOptionalConfigValue(name, ""));
 }
 
 // Sync configuration
@@ -239,12 +297,15 @@ export const SYNC_RESOURCES = getOptionalConfigValue(
 // makes the swarm self-healing: one crash no longer blocks a task forever.
 //
 // Note: the sweep never bootstraps the registry — it probes with
-// AgentStore.registryExists() and returns early when no registry issue exists,
-// so a repo that never opted into the agent layer is not mutated. Disable
+// AgentStore.registryExists() and returns early when neither the registry branch
+// nor a legacy registry issue exists, so a repo that never opted into the agent
+// layer is not mutated. Disable
 // entirely with AGENT_RECLAIM_ENABLED=false or AGENT_RECLAIM_INTERVAL_MS=0.
 export const AGENT_RECLAIM_ENABLED = getBooleanConfigValue("AGENT_RECLAIM_ENABLED", true);
 export const AGENT_RECLAIM_INTERVAL_MS = getNumericConfigValue("AGENT_RECLAIM_INTERVAL_MS", 300000); // 5 min; 0 = disabled
-export const AGENT_STALE_AFTER_MINUTES = getNumericConfigValue("AGENT_STALE_AFTER_MINUTES", 30);
+// Copilot coding agent as an external worker: agent_manage delegate_to_copilot / copilot_status.
+// Off by default; when off both actions refuse with COPILOT_DISABLED.
+export const COPILOT_AGENT_ENABLED = getBooleanConfigValue("COPILOT_AGENT_ENABLED", false);
 
 // Event system configuration
 export const WEBHOOK_SECRET = getOptionalConfigValue("WEBHOOK_SECRET", "");
@@ -252,20 +313,131 @@ export const WEBHOOK_SECRET = getOptionalConfigValue("WEBHOOK_SECRET", "");
 // WEBHOOK_SECRET is set, incoming webhooks are rejected. Set this to true ONLY
 // in trusted local/dev environments to accept unsigned webhooks.
 export const WEBHOOK_ALLOW_UNSIGNED = getBooleanConfigValue("WEBHOOK_ALLOW_UNSIGNED", false);
-export const WEBHOOK_PORT = getNumericConfigValue("WEBHOOK_PORT", 3001);
+export const HTTP_PORT = getNumericConfigValue("HTTP_PORT", 3001);
 export const SSE_ENABLED = getBooleanConfigValue("SSE_ENABLED", true);
+// Remote MCP: serve the same tools over stateless Streamable HTTP at POST /mcp on the
+// HTTP listener (inbound auth required). Off by default; starts the HTTP server.
+export const MCP_HTTP_ENABLED = getBooleanConfigValue("MCP_HTTP_ENABLED", false);
+// AG-UI: stream dashboard state (snapshot, JSON Patch deltas, domain events) to a UI at
+// POST /agui on the HTTP listener (inbound auth required). Off by default; starts the HTTP server.
+export const AGUI_ENABLED = getBooleanConfigValue("AGUI_ENABLED", false);
+// Events arriving within this window share one state recomputation (ms).
+export const AGUI_DEBOUNCE_MS = getNumericConfigValue("AGUI_DEBOUNCE_MS", 500);
+// While someone watches, recompute at this period even without events (ms). 0 = events only.
+export const AGUI_REFRESH_MS = getNumericConfigValue("AGUI_REFRESH_MS", 0);
+// SSE keep-alive comment period (ms).
+export const AGUI_KEEPALIVE_MS = getNumericConfigValue("AGUI_KEEPALIVE_MS", 15000);
+// Events buffered for a slow viewer before it is resynchronized with a fresh snapshot.
+export const AGUI_MAX_QUEUE = getNumericConfigValue("AGUI_MAX_QUEUE", 100);
+// A2A v1 server adapter: publishes /.well-known/agent-card.json (public) and POST /a2a (JSON-RPC,
+// inbound auth) over the task pool. Off by default; starts the HTTP server. Needs A2A_PROJECT_ID.
+export const A2A_ENABLED = getBooleanConfigValue("A2A_ENABLED", false);
+// The GitHub Project (v2 node id, `PVT_...`) whose items are the A2A task pool.
+export const A2A_PROJECT_ID = getOptionalConfigValue("A2A_PROJECT_ID", "");
+// Label put on every issue created through A2A SendMessage.
+export const A2A_TASK_LABEL = getOptionalConfigValue("A2A_TASK_LABEL", "a2a");
+// Public base URL of this server, published in the agent card (default http://HTTP_HOST:HTTP_PORT).
+export const A2A_PUBLIC_URL = getOptionalConfigValue("A2A_PUBLIC_URL", "");
+// Dashboard: the read-only JSON API under /api/v1 (and /ui when the UI is built) on the HTTP
+// listener, inbound auth required. Off by default; starts the HTTP server.
+export const DASHBOARD_ENABLED = getBooleanConfigValue("DASHBOARD_ENABLED", false);
 export const EVENT_RETENTION_DAYS = getNumericConfigValue("EVENT_RETENTION_DAYS", 7);
 export const MAX_EVENTS_IN_MEMORY = getNumericConfigValue("MAX_EVENTS_IN_MEMORY", 1000);
-export const WEBHOOK_TIMEOUT_MS = getNumericConfigValue("WEBHOOK_TIMEOUT_MS", 5000);
-export const WEBHOOK_ALLOWED_ORIGINS = getOptionalConfigValue("WEBHOOK_ALLOWED_ORIGINS", "");
-export const WEBHOOK_RATE_LIMIT = getNumericConfigValue("WEBHOOK_RATE_LIMIT", 100);
-export const WEBHOOK_RATE_WINDOW_MS = getNumericConfigValue("WEBHOOK_RATE_WINDOW_MS", 60000);
+// Preventive push: every INSIGHT_PUSH_INTERVAL_MS the server recomputes insights and publishes
+// `insight.raised` / `insight.worsened` events for new or worsened ones. 0 = off (default).
+export const INSIGHT_PUSH_INTERVAL_MS = getNumericConfigValue("INSIGHT_PUSH_INTERVAL_MS", 0);
+// The default GitHub Project (v2 node id, `PVT_...`): every project-scoped action uses it when
+// `projectId` is omitted, and the preventive push watches it (the push stays off without it).
+export const PROJECT_ID = getOptionalConfigValue("PROJECT_ID", "");
+export const HTTP_TIMEOUT_MS = getNumericConfigValue("HTTP_TIMEOUT_MS", 5000);
+export const HTTP_ALLOWED_ORIGINS = getOptionalConfigValue("HTTP_ALLOWED_ORIGINS", "");
+export const HTTP_RATE_LIMIT = getNumericConfigValue("HTTP_RATE_LIMIT", 100);
+export const HTTP_RATE_WINDOW_MS = getNumericConfigValue("HTTP_RATE_WINDOW_MS", 60000);
+// Network exposure: the HTTP server binds loopback by default. Set HTTP_HOST=0.0.0.0
+// (or a specific interface) explicitly to accept external traffic, e.g. GitHub webhook
+// deliveries or remote SSE clients.
+export const HTTP_HOST = getOptionalConfigValue("HTTP_HOST", "127.0.0.1");
+// Comma-separated exact IPs of reverse proxies whose X-Forwarded-For header is trusted
+// for client-address resolution (rate limiting, audit log). Empty = never trust
+// X-Forwarded-For; the socket peer address is used.
+export const HTTP_TRUSTED_PROXIES = getOptionalConfigValue("HTTP_TRUSTED_PROXIES", "");
+
+// --- Inbound HTTP authentication (/events/*) -------------------------------
+// The events surface fails closed: with neither an EVENTS_AUTH_TOKEN nor an OAuth
+// issuer configured, every /events/* request is rejected (503 "Events API disabled")
+// unless EVENTS_ALLOW_UNAUTHENTICATED=true (trusted local/dev only; logs a warning).
+// POST /webhooks/github is unaffected: it is authenticated by its HMAC signature.
+//   EVENTS_AUTH_TOKEN      static shared bearer token (compared in constant time);
+//                          read through getSecret() at request time so a rotated
+//                          SECRETS_DIR file takes effect without a restart
+//   OAUTH_ISSUER           authorization server issuer; enables OAuth 2.1 resource-server mode
+//   OAUTH_AUDIENCE         resource identifier tokens must be minted for (required with OAUTH_ISSUER)
+//   OAUTH_JWKS_URI         optional JWKS endpoint; discovered from the issuer when unset
+//   OAUTH_REQUIRED_SCOPES  space-separated scopes every token must carry
+//   OAUTH_RESOURCE_URL     public URL of this server, published as RFC 9728 `resource`
+//                          (defaults to OAUTH_AUDIENCE when that is a URL)
+export const EVENTS_ALLOW_UNAUTHENTICATED = getBooleanConfigValue(
+  "EVENTS_ALLOW_UNAUTHENTICATED",
+  false
+);
+export const OAUTH_ISSUER = getOptionalConfigValue("OAUTH_ISSUER", "");
+export const OAUTH_AUDIENCE = getOptionalConfigValue("OAUTH_AUDIENCE", "");
+export const OAUTH_JWKS_URI = getOptionalConfigValue("OAUTH_JWKS_URI", "");
+export const OAUTH_REQUIRED_SCOPES = getOptionalConfigValue("OAUTH_REQUIRED_SCOPES", "");
+export const OAUTH_RESOURCE_URL = getOptionalConfigValue("OAUTH_RESOURCE_URL", "");
+// --- end inbound HTTP authentication ----------------------------------------
+
+// Mutation audit log (JSONL file). On by default; AUDIT_LOG_ENABLED=false turns it off.
+export const AUDIT_LOG_ENABLED = getBooleanConfigValue("AUDIT_LOG_ENABLED", true);
+export const DEFAULT_AUDIT_LOG_PATH = ".mcp-audit/mutations.jsonl";
+export const AUDIT_LOG_PATH = getOptionalConfigValue("AUDIT_LOG_PATH", DEFAULT_AUDIT_LOG_PATH);
+
+// Permission policy enforced by the tool dispatcher (see domain/policy.ts).
+//   MCP_READ_ONLY=true            refuse every write and destructive action
+//   MCP_DENY_ACTIONS="a.b,c.*"    refuse named actions ("tool.action" or "tool.*"), comma-separated
+export const MCP_READ_ONLY = getBooleanConfigValue("MCP_READ_ONLY", false);
+export const MCP_DENY_ACTIONS = getOptionalConfigValue("MCP_DENY_ACTIONS", "");
+
+// Principals (authenticated `sub`s of remote `/mcp` callers) that may act as ANY agent.
+// Every other remote caller may act only as agents it registered itself. Comma-separated;
+// read fresh on each call. stdio is a single trusted caller and is unaffected.
+export function getRemoteOrchestratorPrincipals(): string[] {
+  return getOptionalConfigValue("REMOTE_ORCHESTRATOR_PRINCIPALS", "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+// OpenTelemetry export. Tracing export is active only when an endpoint is set.
+export const OTEL_EXPORTER_OTLP_ENDPOINT = getOptionalConfigValue(
+  "OTEL_EXPORTER_OTLP_ENDPOINT",
+  ""
+);
+export const OTEL_SERVICE_NAME = getOptionalConfigValue(
+  "OTEL_SERVICE_NAME",
+  "mcp-github-project-manager"
+);
+
+// GitHub GraphQL rate-limit floor: below this many remaining points, callers back off.
+export const RATE_LIMIT_FLOOR = getNumericConfigValue("RATE_LIMIT_FLOOR", 100);
 
 // AI Provider configuration
 export const ANTHROPIC_API_KEY = getOptionalConfigValue("ANTHROPIC_API_KEY", "");
 export const OPENAI_API_KEY = getOptionalConfigValue("OPENAI_API_KEY", "");
 export const GOOGLE_API_KEY = getOptionalConfigValue("GOOGLE_API_KEY", "");
 export const PERPLEXITY_API_KEY = getOptionalConfigValue("PERPLEXITY_API_KEY", "");
+
+// Google Vertex AI (Gemini via Application Default Credentials).
+// No key material lives in our config: the SDK discovers credentials through
+// google-auth-library ADC (GOOGLE_APPLICATION_CREDENTIALS file, gcloud user
+// ADC, or the metadata server / workload identity). Read at call time so the
+// project can be set or rotated without re-importing this module.
+export const DEFAULT_GOOGLE_VERTEX_LOCATION = "us-central1";
+export const getGoogleVertexProject = (): string =>
+  getOptionalConfigValue("GOOGLE_VERTEX_PROJECT", "").trim();
+export const getGoogleVertexLocation = (): string =>
+  getOptionalConfigValue("GOOGLE_VERTEX_LOCATION", DEFAULT_GOOGLE_VERTEX_LOCATION).trim() ||
+  DEFAULT_GOOGLE_VERTEX_LOCATION;
 
 // AI Model configuration
 export const AI_MAIN_MODEL = getOptionalConfigValue("AI_MAIN_MODEL", "");
@@ -317,6 +489,11 @@ export const INCLUDE_IMPLEMENTATION_GUIDANCE = getBooleanConfigValue(
 // GitHub AI Integration
 export const AUTO_CREATE_PROJECT_FIELDS = getBooleanConfigValue("AUTO_CREATE_PROJECT_FIELDS", true);
 export const AI_BATCH_SIZE = getNumericConfigValue("AI_BATCH_SIZE", 10);
+// Per-session token budget for the AI task pipeline (0 = unlimited).
+export const AI_SESSION_TOKEN_LIMIT = Math.max(
+  0,
+  getNumericConfigValue("AI_SESSION_TOKEN_LIMIT", 0)
+);
 
 // Export CLI options for use in other modules
 
@@ -329,3 +506,15 @@ export const CLI_OPTIONS = cliOptions;
 // Controls which compound tool groups are exposed to MCP clients.
 // Values: 'all' (default) or comma-separated list of: core, ai, agents, events, system
 export const MCP_TOOL_GROUPS = getOptionalConfigValue("MCP_TOOL_GROUPS", "all");
+
+// Role preset: which tools a connection lists (stdio, and the default for a remote
+// session that sends no `?preset=`). Values: worker | reviewer | orchestrator | pm | exec | all.
+// Combines with MCP_TOOL_GROUPS by intersection. See ADR-022.
+const rawToolPreset = getOptionalConfigValue("MCP_TOOL_PRESET", DEFAULT_TOOL_PRESET);
+const parsedToolPreset = parseToolPreset(rawToolPreset);
+if (!parsedToolPreset) {
+  throw new Error(
+    `MCP_TOOL_PRESET="${rawToolPreset}" is not a preset. Valid presets: ${TOOL_PRESETS.join(", ")}.`
+  );
+}
+export const MCP_TOOL_PRESET: ToolPreset = parsedToolPreset;

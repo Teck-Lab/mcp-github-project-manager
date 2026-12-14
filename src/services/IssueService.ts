@@ -1,23 +1,50 @@
-import type { CreateIssue, Issue } from "../domain/types";
-import { filterByStatus, parseResourceStatus } from "../domain/utils/StatusParser";
+import {
+  connectionAfterFromCursor,
+  type ListResult,
+  listFromConnection,
+  listFromRestPage,
+  makeListResult,
+  restPageFromCursor,
+} from "../domain/contract";
+import { ResourceStatus } from "../domain/resource-types";
+import type {
+  CreateIssue,
+  Issue,
+  IssueDependency,
+  IssuePage,
+  IssueProjectMembership,
+  IssueTypeDefinition,
+} from "../domain/types";
+import { parseResourceStatus } from "../domain/utils/StatusParser";
 import type { GitHubRepositoryFactory } from "../infrastructure/github/GitHubRepositoryFactory";
+import type {
+  DraftIssue,
+  GitHubDraftIssueRepository,
+} from "../infrastructure/github/repositories/GitHubDraftIssueRepository";
+import type {
+  GitHubIssueCommentRepository,
+  IssueComment,
+} from "../infrastructure/github/repositories/GitHubIssueCommentRepository";
 import type { GitHubIssueRepository } from "../infrastructure/github/repositories/GitHubIssueRepository";
+import {
+  currentIdempotencyScope,
+  IdempotencyConflictError,
+  type IdempotencyScope,
+  idempotencyMarker,
+  matchIdempotencyMarker,
+} from "../infrastructure/idempotency/IdempotencyStore";
 import { safeCall } from "./utils/safeCall";
 
-/** A GitHub issue comment as returned by the REST API. */
-export interface IssueComment {
-  id: number;
-  body: string;
-  user: string;
-  createdAt: string;
-  updatedAt: string;
-}
+export type { DraftIssue, IssueComment };
 
-/** A GitHub Projects v2 draft issue. */
-export interface DraftIssue {
-  id: string;
-  title: string;
-  body: string;
+export interface ListIssuesOptions {
+  status?: string;
+  milestone?: string;
+  labels?: string[];
+  assignee?: string;
+  sort?: string;
+  direction?: string;
+  limit?: number;
 }
 
 /**
@@ -38,6 +65,14 @@ export class IssueService {
     return this.factory.createIssueRepository();
   }
 
+  private get commentRepo(): GitHubIssueCommentRepository {
+    return this.factory.createIssueCommentRepository();
+  }
+
+  private get draftRepo(): GitHubDraftIssueRepository {
+    return this.factory.createDraftIssueRepository();
+  }
+
   async createIssue(data: {
     title: string;
     description: string;
@@ -47,36 +82,124 @@ export class IssueService {
     priority?: string;
     type?: string;
   }): Promise<Issue> {
+    const { issue, typeFailure } = await this.createIssueWithOutcome(data);
+    if (typeFailure !== undefined) {
+      throw new Error(
+        `Issue #${issue.number} was created but setting its type to "${data.type}" failed: ${typeFailure}`
+      );
+    }
+    return issue;
+  }
+
+  /**
+   * Creates an issue and reports a partial failure instead of throwing: the
+   * issue exists even when its organization issue type could not be set, and
+   * `typeFailure` then carries GitHub's reason (the caller must not retry the
+   * create: that would make a duplicate).
+   */
+  async createIssueWithOutcome(data: {
+    title: string;
+    description: string;
+    milestoneId?: string;
+    assignees?: string[];
+    labels?: string[];
+    priority?: string;
+    type?: string;
+  }): Promise<{ issue: Issue; typeFailure?: string }> {
+    // An idempotent create (see IdempotencyStore) first looks for the issue an earlier call
+    // with this key made, so a retry after a restart or on another replica does not duplicate
+    // it; otherwise the issue is stamped with the key's hidden marker.
+    const scope = currentIdempotencyScope();
+    if (scope) {
+      const existing = await safeCall(() => this.findIssueByIdempotencyKey(scope));
+      // Outside safeCall: a key reused with other arguments is the caller's error, not a GitHub one.
+      if (existing === "conflict") throw new IdempotencyConflictError(scope.key);
+      if (existing) {
+        scope.recovered = true;
+        return { issue: existing };
+      }
+    }
     return safeCall(async () => {
-      const labels = data.labels || [];
+      const labels = [...(data.labels ?? [])];
       if (data.priority) labels.push(`priority:${data.priority}`);
-      if (data.type) labels.push(`type:${data.type}`);
 
       const issueData: CreateIssue = {
         title: data.title,
-        description: data.description,
+        description: scope
+          ? `${data.description}\n\n${idempotencyMarker(scope)}`
+          : data.description,
         assignees: data.assignees || [],
         labels,
         milestoneId: data.milestoneId,
       };
 
       const issue = await this.issueRepo.create(issueData);
-      // Return plain object for MCP compatibility
-      return issue;
+      if (!data.type) return { issue };
+
+      // Native-first: the organization issue type is a separate write. Only when
+      // GitHub has no such native type does the repository fall back to a
+      // `type:<name>` label, and that fallback is visible on the returned issue.
+      let applied: IssueTypeDefinition | null;
+      try {
+        applied = await this.issueRepo.setIssueType(String(issue.number), data.type);
+      } catch (error) {
+        return { issue, typeFailure: error instanceof Error ? error.message : String(error) };
+      }
+      if (!applied) return { issue };
+      return {
+        issue:
+          applied.source === "label"
+            ? { ...issue, labels: [...issue.labels, `type:${applied.name.toLowerCase()}`] }
+            : { ...issue, issueTypeName: applied.name, issueTypeId: applied.id },
+      };
     });
   }
 
-  async listIssues(
-    options: {
-      status?: string;
-      milestone?: string;
-      labels?: string[];
-      assignee?: string;
-      sort?: string;
-      direction?: string;
-      limit?: number;
-    } = {}
-  ): Promise<Issue[]> {
+  /**
+   * The issue an earlier create with `scope.key` made, found by its hidden body marker among
+   * the repository's 200 most recently created issues. The same key on a different request
+   * is a conflict, exactly as for the in-memory store.
+   */
+  private async findIssueByIdempotencyKey(
+    scope: IdempotencyScope
+  ): Promise<Issue | "conflict" | undefined> {
+    const octokit = this.factory.getOctokit();
+    const { owner, repo } = this.factory.getConfig();
+    for (let page = 1; page <= 2; page++) {
+      const { data } = await octokit.rest.issues.listForRepo({
+        owner,
+        repo,
+        state: "all",
+        sort: "created",
+        direction: "desc",
+        per_page: 100,
+        page,
+      });
+      for (const item of data) {
+        if (item.pull_request) continue;
+        const match = matchIdempotencyMarker(item.body, scope);
+        if (match === "none") continue;
+        if (match === "different") return "conflict";
+        const issue = await this.issueRepo.findById(String(item.number));
+        if (issue) return issue;
+      }
+      if (data.length < 100) break;
+    }
+    return undefined;
+  }
+
+  /**
+   * Lists issues. Status, labels, assignee, milestone and ordering are applied
+   * by GitHub, so the result is correct for repositories with any number of
+   * issues. Use {@link listIssuesPage} to also learn the total and whether the
+   * list was truncated.
+   */
+  async listIssues(options: ListIssuesOptions = {}): Promise<Issue[]> {
+    return (await this.listIssuesPage(options)).issues;
+  }
+
+  /** Like {@link listIssues}, with `totalCount` and `truncated` for the same filters. */
+  async listIssuesPage(options: ListIssuesOptions = {}): Promise<IssuePage> {
     return safeCall(async () => {
       const {
         status = "open",
@@ -88,44 +211,23 @@ export class IssueService {
         limit = 30,
       } = options;
 
-      let issues: Issue[];
-      if (milestone) {
-        issues = await this.issueRepo.findByMilestone(milestone);
-      } else {
-        issues = await this.issueRepo.findAll();
-      }
+      const resourceStatus = status === "all" ? undefined : parseResourceStatus(status, "issue");
+      const state =
+        resourceStatus === undefined
+          ? "all"
+          : resourceStatus === ResourceStatus.CLOSED || resourceStatus === ResourceStatus.COMPLETED
+            ? "closed"
+            : "open";
 
-      if (status !== "all") {
-        issues = filterByStatus(issues, status, "issue");
-      }
-
-      if (labels.length > 0) {
-        issues = issues.filter((issue) => labels.every((label) => issue.labels.includes(label)));
-      }
-
-      if (assignee) {
-        issues = issues.filter((issue) => issue.assignees.includes(assignee));
-      }
-
-      issues.sort((a, b) => {
-        let valueA: string | number | undefined;
-        let valueB: string | number | undefined;
-        switch (sort) {
-          case "updated":
-            valueA = a.updatedAt;
-            valueB = b.updatedAt;
-            break;
-          case "created":
-          default:
-            valueA = a.createdAt;
-            valueB = b.createdAt;
-        }
-        const comparison = valueA.localeCompare(valueB);
-        return direction === "desc" ? -comparison : comparison;
+      return this.issueRepo.findPage({
+        state,
+        labels,
+        assignee,
+        milestoneId: milestone,
+        sort: sort === "updated" ? "updated" : "created",
+        direction: direction === "asc" ? "asc" : "desc",
+        limit,
       });
-
-      // Return plain objects for MCP compatibility
-      return issues.slice(0, limit);
     });
   }
 
@@ -134,6 +236,49 @@ export class IssueService {
       const issue = await this.issueRepo.findById(issueId);
       // Return plain object for MCP compatibility
       return issue;
+    });
+  }
+
+  /**
+   * One page of issues as a `ListResult`. Status, labels, assignee, milestone
+   * and ordering run on GitHub, so the page and `total` are right for a
+   * repository of any size. `cursor` is the `pageInfo.nextCursor` of the
+   * previous page (foreign or malformed: `ValidationError`); `total` is the
+   * number of matches, reported on the first page.
+   *
+   * `milestone` and `assignee` take the sentinels `none` (has none) and `*`
+   * (has any); a milestone is a number or a node id.
+   */
+  async listIssuesPaged(options: {
+    status?: string;
+    milestone?: string;
+    labels?: string[];
+    assignee?: string;
+    sort?: "created" | "updated";
+    direction?: "asc" | "desc";
+    limit: number;
+    cursor?: string;
+  }): Promise<ListResult<Issue>> {
+    return safeCall(async () => {
+      const status = options.status ?? "open";
+      const resourceStatus = status === "all" ? undefined : parseResourceStatus(status, "issue");
+      const state =
+        resourceStatus === undefined
+          ? "all"
+          : resourceStatus === ResourceStatus.CLOSED || resourceStatus === ResourceStatus.COMPLETED
+            ? "closed"
+            : "open";
+      const page = await this.issueRepo.findIssuePage({
+        state,
+        labels: options.labels,
+        assignee: options.assignee,
+        milestoneId: options.milestone,
+        sort: options.sort,
+        direction: options.direction,
+        limit: options.limit,
+        after: connectionAfterFromCursor(options.cursor),
+      });
+      return listFromConnection(page, (issue) => issue, { cursor: options.cursor });
     });
   }
 
@@ -146,6 +291,7 @@ export class IssueService {
       milestoneId?: string | null;
       assignees?: string[];
       labels?: string[];
+      type?: string;
     }
   ): Promise<Issue> {
     return safeCall(async () => {
@@ -164,92 +310,127 @@ export class IssueService {
       }
 
       const issue = await this.issueRepo.update(issueId, data);
+      // The issue type is a separate write: the native organization issue
+      // type is not part of the issue update input.
+      if (updates.type) {
+        await this.issueRepo.setIssueType(issueId, updates.type);
+      }
       // Return plain object for MCP compatibility
       return issue;
     });
   }
 
-  async createIssueComment(data: { issueNumber: number; body: string }): Promise<IssueComment> {
+  /**
+   * The native "blocked by" edges of an issue.
+   *
+   * `direction` selects which side of the edge is read: `blocked_by` are the
+   * issues that block this one, `blocking` are the issues this one blocks.
+   * The edges that predate the native API (`blocked-by:#123` labels) are
+   * merged into the answer, so a board wired up before the native edge
+   * exists keeps working.
+   */
+  async listIssueBlockers(
+    issueId: string,
+    direction: "blocked_by" | "blocking" = "blocked_by"
+  ): Promise<IssueDependency[]> {
     return safeCall(async () => {
-      const octokit = this.factory.getOctokit();
-      const config = this.factory.getConfig();
-
-      const response = await octokit.rest.issues.createComment({
-        owner: config.owner,
-        repo: config.repo,
-        issue_number: data.issueNumber,
-        body: data.body,
-      });
-
-      return {
-        id: response.data.id,
-        body: response.data.body || "",
-        user: response.data.user?.login || "unknown",
-        createdAt: response.data.created_at,
-        updatedAt: response.data.updated_at,
-      };
+      return direction === "blocking"
+        ? await this.issueRepo.listBlocking(issueId)
+        : await this.issueRepo.listBlockers(issueId);
     });
   }
 
+  /** Makes an issue blocked by another one (native edge). */
+  async addIssueBlocker(issueId: string, blockingIssueId: string): Promise<IssueDependency> {
+    return safeCall(async () => this.issueRepo.addBlocker(issueId, blockingIssueId));
+  }
+
+  /** Removes a native "blocked by" edge. */
+  async removeIssueBlocker(issueId: string, blockingIssueId: string): Promise<void> {
+    return safeCall(async () => this.issueRepo.removeBlocker(issueId, blockingIssueId));
+  }
+
+  /** The issue types the organization defines. */
+  async listIssueTypes(): Promise<IssueTypeDefinition[]> {
+    return safeCall(async () => this.issueRepo.listIssueTypes());
+  }
+
+  /**
+   * Sets the issue type.
+   *
+   * The native organization issue type is written when the deployment knows
+   * it; otherwise the `type:<name>` label emulation is used.
+   */
+  async setIssueType(issueId: string, issueType: string): Promise<IssueTypeDefinition | null> {
+    return safeCall(async () => this.issueRepo.setIssueType(issueId, issueType));
+  }
+
+  /** The projects an issue is tracked on (native reverse membership). */
+  async getIssueProjectMembership(issueId: string): Promise<IssueProjectMembership> {
+    return safeCall(async () => this.issueRepo.getProjectMembership(issueId));
+  }
+
+  async createIssueComment(data: { issueNumber: number; body: string }): Promise<IssueComment> {
+    return safeCall(async () => this.commentRepo.create(data.issueNumber, data.body));
+  }
+
   async updateIssueComment(data: { commentId: number; body: string }): Promise<IssueComment> {
-    return safeCall(async () => {
-      const octokit = this.factory.getOctokit();
-      const config = this.factory.getConfig();
-
-      const response = await octokit.rest.issues.updateComment({
-        owner: config.owner,
-        repo: config.repo,
-        comment_id: data.commentId,
-        body: data.body,
-      });
-
-      return {
-        id: response.data.id,
-        body: response.data.body || "",
-        user: response.data.user?.login || "unknown",
-        createdAt: response.data.created_at,
-        updatedAt: response.data.updated_at,
-      };
-    });
+    return safeCall(async () => this.commentRepo.update(data.commentId, data.body));
   }
 
   async deleteIssueComment(data: {
     commentId: number;
   }): Promise<{ success: boolean; message: string }> {
     return safeCall(async () => {
-      const octokit = this.factory.getOctokit();
-      const config = this.factory.getConfig();
-
-      await octokit.rest.issues.deleteComment({
-        owner: config.owner,
-        repo: config.repo,
-        comment_id: data.commentId,
-      });
-
+      await this.commentRepo.delete(data.commentId);
       return { success: true, message: `Comment ${data.commentId} deleted successfully` };
     });
   }
 
   async listIssueComments(data: { issueNumber: number; limit?: number }): Promise<IssueComment[]> {
+    return safeCall(async () => this.commentRepo.list(data.issueNumber, data.limit || 30));
+  }
+
+  /**
+   * One page of an issue's comments, oldest first, as a `ListResult`. `cursor`
+   * is the `pageInfo.nextCursor` of the previous page; a foreign or malformed
+   * one is a `ValidationError`, never a silent restart.
+   */
+  async listIssueCommentsPage(data: {
+    issueNumber: number;
+    limit: number;
+    cursor?: string;
+  }): Promise<ListResult<IssueComment>> {
     return safeCall(async () => {
-      const octokit = this.factory.getOctokit();
-      const config = this.factory.getConfig();
-
-      const response = await octokit.rest.issues.listComments({
-        owner: config.owner,
-        repo: config.repo,
-        issue_number: data.issueNumber,
-        per_page: data.limit || 30,
+      const page = restPageFromCursor(data.cursor);
+      const result = await this.commentRepo.listPage(data.issueNumber, {
+        page,
+        perPage: data.limit,
       });
-
-      return response.data.map((comment) => ({
-        id: comment.id,
-        body: comment.body || "",
-        user: comment.user?.login || "unknown",
-        createdAt: comment.created_at,
-        updatedAt: comment.updated_at,
-      }));
+      return listFromRestPage(result.items, {
+        page,
+        perPage: data.limit,
+        hasNext: result.hasNext,
+      });
     });
+  }
+
+  /**
+   * Every blocking edge of an issue as a complete `ListResult` (an issue has few
+   * edges; nothing is capped). See {@link listIssueBlockers} for `direction`.
+   */
+  async listIssueBlockersPage(
+    issueId: string,
+    direction: "blocked_by" | "blocking" = "blocked_by"
+  ): Promise<ListResult<IssueDependency>> {
+    const edges = await this.listIssueBlockers(issueId, direction);
+    return makeListResult(edges, { total: edges.length, view: "detail" });
+  }
+
+  /** The organization's issue types as a complete `ListResult`. */
+  async listIssueTypesPage(): Promise<ListResult<IssueTypeDefinition>> {
+    const types = await this.listIssueTypes();
+    return makeListResult(types, { total: types.length, view: "detail" });
   }
 
   async createDraftIssue(data: {
@@ -258,45 +439,7 @@ export class IssueService {
     body?: string;
     assigneeIds?: string[];
   }): Promise<DraftIssue> {
-    return safeCall(async () => {
-      const mutation = `
-        mutation($input: AddProjectV2DraftIssueInput!) {
-          addProjectV2DraftIssue(input: $input) {
-            projectV2Item {
-              id
-              content {
-                ... on DraftIssue {
-                  id
-                  title
-                  body
-                }
-              }
-            }
-          }
-        }
-      `;
-
-      interface AddDraftIssueResponse {
-        addProjectV2DraftIssue: {
-          projectV2Item: {
-            id: string;
-            content: { id: string; title: string; body: string };
-          };
-        };
-      }
-
-      const response = await this.factory.graphql<AddDraftIssueResponse>(mutation, {
-        input: {
-          projectId: data.projectId,
-          title: data.title,
-          body: data.body || "",
-          assigneeIds: data.assigneeIds || [],
-        },
-      });
-
-      const content = response.addProjectV2DraftIssue.projectV2Item.content;
-      return { id: content.id, title: content.title, body: content.body };
-    });
+    return safeCall(async () => this.draftRepo.create(data));
   }
 
   async updateDraftIssue(data: {
@@ -304,51 +447,18 @@ export class IssueService {
     title?: string;
     body?: string;
     assigneeIds?: string[];
-  }): Promise<DraftIssue> {
-    return safeCall(async () => {
-      const mutation = `
-        mutation($input: UpdateProjectV2DraftIssueInput!) {
-          updateProjectV2DraftIssue(input: $input) {
-            draftIssue {
-              id
-              title
-              body
-            }
-          }
-        }
-      `;
-
-      interface UpdateDraftIssueResponse {
-        updateProjectV2DraftIssue: {
-          draftIssue: { id: string; title: string; body: string };
-        };
-      }
-
-      const input: Record<string, unknown> = { draftIssueId: data.draftIssueId };
-      if (data.title !== undefined) input.title = data.title;
-      if (data.body !== undefined) input.body = data.body;
-      if (data.assigneeIds !== undefined) input.assigneeIds = data.assigneeIds;
-
-      const response = await this.factory.graphql<UpdateDraftIssueResponse>(mutation, { input });
-      const draftIssue = response.updateProjectV2DraftIssue.draftIssue;
-      return { id: draftIssue.id, title: draftIssue.title, body: draftIssue.body };
-    });
+  }): Promise<Omit<DraftIssue, "itemId">> {
+    return safeCall(async () => this.draftRepo.update(data));
   }
 
+  /** Delete a draft by deleting its project item (`PVTI_…`). */
   async deleteDraftIssue(data: {
-    draftIssueId: string;
+    projectId: string;
+    itemId: string;
   }): Promise<{ success: boolean; message: string }> {
     return safeCall(async () => {
-      const mutation = `
-        mutation($input: DeleteProjectV2DraftIssueInput!) {
-          deleteProjectV2DraftIssue(input: $input) {
-            draftIssue { id }
-          }
-        }
-      `;
-
-      await this.factory.graphql(mutation, { input: { draftIssueId: data.draftIssueId } });
-      return { success: true, message: `Draft issue ${data.draftIssueId} deleted successfully` };
+      await this.draftRepo.delete(data.projectId, data.itemId);
+      return { success: true, message: `Draft item ${data.itemId} deleted successfully` };
     });
   }
 }

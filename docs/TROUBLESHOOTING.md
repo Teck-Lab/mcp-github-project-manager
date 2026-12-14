@@ -36,6 +36,28 @@ echo "GITHUB_OWNER: $GITHUB_OWNER"
 echo "GITHUB_REPO: $GITHUB_REPO"
 ```
 
+### Which Token Is Actually Being Used?
+
+GitHub credentials are resolved through a chain, per tool call — first hit wins:
+
+1. GitHub App installation (`GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY` + `GITHUB_APP_INSTALLATION_ID`)
+2. `--token` CLI flag
+3. `$SECRETS_DIR/GITHUB_TOKEN` file (when `SECRETS_DIR` is set)
+4. `GITHUB_TOKEN` environment variable
+5. Stored OAuth token from `mcp-github-project-manager auth login` (check with `auth status`)
+6. `gh auth token` — a working `gh` CLI login means no configuration is needed
+
+If the server authenticates with a credential you did not expect, check the
+higher tiers (App config, a `$SECRETS_DIR/GITHUB_TOKEN` file) and verify with
+`--verbose` (`auth: <mode> (<source>)`). Disable the `gh` fallback with
+`GH_CLI_TOKEN_FALLBACK=false`.
+
+A **GitHub App** configuration outranks all of the above: when `GITHUB_APP_ID`,
+`GITHUB_APP_PRIVATE_KEY` and `GITHUB_APP_INSTALLATION_ID` are all set, the server
+authenticates as the App installation and does not use a PAT. If only some of the
+three are set, authentication fails. Check the named missing variable. When
+`GITHUB_APP_REQUIRED=true`, all three are always required.
+
 ---
 
 ## Common Issues
@@ -223,13 +245,13 @@ echo "GITHUB_REPO: $GITHUB_REPO"
 2. **If running from source:**
    ```bash
    # Rebuild
-   pnpm install
-   pnpm run build
+   npm install
+   npm run build
    ```
 
 3. **Check Node.js version:**
    ```bash
-   # Requires Node.js 22.12+ (24 is the supported target)
+   # Requires Node.js 22.15+ (24 is the supported target)
    node --version
    ```
 
@@ -273,9 +295,9 @@ echo "GITHUB_REPO: $GITHUB_REPO"
 
 **Solutions:**
 
-1. **Verify pnpm dlx can run the package:**
+1. **Verify the package can run:**
    ```bash
-   pnpm dlx mcp-github-project-manager --help
+   npx -y mcp-github-project-manager --help
    ```
 
 2. **Try with bunx:**
@@ -493,11 +515,72 @@ Use `cmd` wrapper in MCP config:
 
 1. **Verify project ID format:**
    - Projects v2 use GraphQL node IDs (e.g., `PVT_xxxxx`)
-   - Get ID from project URL or use `list_projects`
+   - Get the ID from the project URL, or list projects with
+     `manage_project` (action: `list`)
 
 2. **Check project access:**
    - Verify you have access in GitHub UI
    - Ensure token has `project` scope
+
+---
+
+## Tool and Tool-Group Issues
+
+### A Tool Is Missing From the Client
+
+`MCP_TOOL_GROUPS` filters the exposed tool set by **group name**, not by tool
+name. Check:
+
+```bash
+echo "MCP_TOOL_GROUPS=$MCP_TOOL_GROUPS"
+```
+
+Valid group names are `core`, `ai`, `agents`, `events`, `system`, or `all`
+(default). A tool name in this variable (e.g. `manage_issues`) exposes
+**nothing**. Only `discover_tools` is always exposed regardless of the setting.
+
+### A Tool Call Returned an Error Result
+
+Under MCP v2 a tool that runs and fails returns `{ content, isError: true }` —
+the failure is visible to the model so it can recover, and it is **not** a
+JSON-RPC error; the stable code is in `_meta.error`. JSON-RPC errors are
+reserved for protocol faults, such as calling a tool that does not exist.
+Arguments are validated against the declared `inputSchema` before the handler
+runs, so a malformed call never reaches business logic. See
+[TOOLS.md](TOOLS.md#error-semantics).
+
+### `BudgetExhausted`
+
+An AI tool refused with `BudgetExhausted` means the calling agent's token budget
+has `hardStop` set and is used up. Check it with `agent_manage` `get_budget`;
+raise it with `set_budget` or wait for its reset period. This is the **per-agent**
+budget; it is unrelated to `AI_SESSION_TOKEN_LIMIT`, which only makes optional AI
+steps of one task-generation run fall back.
+
+### `manage_sprints delete` Is Refused
+
+Deleting a sprint is irreversible, so it needs `confirm: true` in the call.
+
+### The Same `idempotencyKey` Is Rejected
+
+A key may be reused only with the identical request (within 24 h it replays the
+first result, flagged `replayed: true`). Reusing it with different arguments is
+refused; use a new key for a different create.
+
+### Calls Slow Down or Wait on Rate Limits
+
+Once the remaining GraphQL points fall below `RATE_LIMIT_FLOOR` (default 100) the
+server waits for the reset instead of spending the last points; a wait longer
+than its cap surfaces as a rate-limit error. Lower the floor or reduce
+call volume; see [CONFIGURATION.md](CONFIGURATION.md).
+
+### `/events/*` Returns 503 or 401
+
+The event routes require `EVENTS_AUTH_TOKEN` (sent as `Authorization: Bearer …`);
+with no token configured they fail closed with 503. For trusted local development
+only, `EVENTS_ALLOW_UNAUTHENTICATED=true` disables the check. The listener binds
+`127.0.0.1` unless `HTTP_HOST` says otherwise — inside a container publishing
+the port, set `HTTP_HOST=0.0.0.0`.
 
 ---
 
@@ -528,8 +611,8 @@ Debug logs show:
 [DEBUG] GitHub API request: GET /repos/owner/repo
 [DEBUG] Response: 200 OK (123ms)
 [DEBUG] Rate limit: 4999/5000 remaining
-[DEBUG] Tool invocation: create_issue
-[DEBUG] Parameters: { title: "...", body: "..." }
+[DEBUG] Tool invocation: manage_issues
+[DEBUG] Parameters: { action: "create", title: "...", body: "..." }
 ```
 
 ---
@@ -592,5 +675,6 @@ Report bugs and feature requests at:
 ## See Also
 
 - [Configuration Guide](CONFIGURATION.md) - Complete configuration reference
-- [Tool Reference](TOOLS.md) - 16 compound tools (134 actions)
+- [Tool Reference](TOOLS.md) - <!-- count:tools -->21<!-- /count --> compound tools (<!-- count:actions -->191<!-- /count --> actions)
 - [API Reference](API.md) - Service and infrastructure APIs
+- [Deployment Guide](deployment.md) - Docker and client installation

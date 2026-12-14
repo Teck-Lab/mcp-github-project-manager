@@ -1,17 +1,19 @@
 import { z } from "zod";
 import {
   type FeatureRequirement,
-  type MockPRD,
+  type PRDSummary,
   type TaskComplexity,
   type TaskPriority,
   TaskStatus,
+  type TraceabilityMatrix,
 } from "../../../domain/ai-types.js";
 import type { MCPResponse } from "../../../domain/mcp-types.js";
 import { RequirementsTraceabilityService } from "../../../services/RequirementsTraceabilityService.js";
+import { logger, redactSecretPatterns } from "../../logger/index.js";
 import { ANNOTATION_PATTERNS } from "../annotations/tool-annotations.js";
 import { TraceabilityMatrixOutputSchema } from "../schemas/ai-schemas.js";
 import { ToolResultFormatter } from "../ToolResultFormatter.js";
-import type { ToolDefinition, ToolSchema } from "../ToolValidator.js";
+import { type ToolDefinition, type ToolSchema, ToolValidator } from "../ToolValidator.js";
 
 // Schema for create_traceability_matrix tool
 const createTraceabilityMatrixSchema = z.object({
@@ -65,9 +67,12 @@ export type CreateTraceabilityMatrixArgs = z.infer<typeof createTraceabilityMatr
 /**
  * Implementation function for create_traceability_matrix tool
  */
-async function executeCreateTraceabilityMatrix(
-  args: CreateTraceabilityMatrixArgs
-): Promise<MCPResponse> {
+async function executeCreateTraceabilityMatrix(rawArgs: unknown): Promise<MCPResponse> {
+  const args = ToolValidator.validate(
+    "create_traceability_matrix",
+    rawArgs,
+    createTraceabilityMatrixSchema as unknown as ToolSchema<CreateTraceabilityMatrixArgs>
+  );
   const traceabilityService = new RequirementsTraceabilityService();
 
   try {
@@ -79,8 +84,8 @@ async function executeCreateTraceabilityMatrix(
       dependencies: [], // Default empty dependencies
     }));
 
-    // Create mock PRD from content
-    const mockPRD: MockPRD = {
+    // Summarise the user-supplied PRD content for traceability (no stored PRD exists)
+    const prdSummary: PRDSummary = {
       id: `prd-${args.projectId}`,
       title: `PRD for ${args.projectId}`,
       overview: args.prdContent.substring(0, 500),
@@ -118,14 +123,13 @@ async function executeCreateTraceabilityMatrix(
     // Create comprehensive traceability matrix
     const traceabilityMatrix = traceabilityService.createTraceabilityMatrix(
       args.projectId,
-      mockPRD,
+      prdSummary,
       features,
       aiTasks
     );
 
     // Validate completeness if requested
-    // biome-ignore lint/suspicious/noExplicitAny: unvalidated AI response shape
-    let validation: any;
+    let validation: TraceabilityValidation | undefined;
     if (args.validateCompleteness) {
       validation = validateTraceabilityCompleteness(traceabilityMatrix);
     }
@@ -144,9 +148,9 @@ async function executeCreateTraceabilityMatrix(
       totalTasks: traceabilityMatrix.tasks.length,
     });
   } catch (error) {
-    process.stderr.write(`Error in create_traceability_matrix tool: ${error}\n`);
+    logger.error(`Error in create_traceability_matrix tool: ${error}`);
     return ToolResultFormatter.formatSuccess("create_traceability_matrix", {
-      error: `Failed to create traceability matrix: ${error instanceof Error ? error.message : "Unknown error"}`,
+      error: `Failed to create traceability matrix: ${redactSecretPatterns(error instanceof Error ? error.message : "Unknown error")}`,
       success: false,
     });
   }
@@ -204,15 +208,17 @@ function extractSuccessMetricsFromContent(content: string): string[] {
   return metrics;
 }
 
-/**
- * Validate traceability matrix completeness
- */
-function validateTraceabilityCompleteness(matrix: any): {
+interface TraceabilityValidation {
   isComplete: boolean;
   score: number;
   issues: string[];
   recommendations: string[];
-} {
+}
+
+/**
+ * Validate traceability matrix completeness
+ */
+function validateTraceabilityCompleteness(matrix: TraceabilityMatrix): TraceabilityValidation {
   const issues = [];
   const recommendations = [];
   let score = 100;
@@ -264,8 +270,8 @@ function validateTraceabilityCompleteness(matrix: any): {
  * Format traceability matrix summary
  */
 function formatTraceabilityMatrixSummary(
-  matrix: any,
-  validation: any,
+  matrix: TraceabilityMatrix,
+  validation: TraceabilityValidation | undefined,
   args: CreateTraceabilityMatrixArgs
 ): string {
   const sections = [
@@ -304,8 +310,8 @@ function formatTraceabilityMatrixSummary(
   if (coverage.orphanedTasks.length > 0) {
     sections.push(
       "### ⚠️ Orphaned Tasks (No Requirements Link)",
-      ...coverage.orphanedTasks.slice(0, 5).map((taskId: string) => {
-        const task = matrix.tasks.find((t: any) => t.id === taskId);
+      ...coverage.orphanedTasks.slice(0, 5).map((taskId) => {
+        const task = matrix.tasks.find((t) => t.id === taskId);
         return `- ${task?.title || taskId}`;
       }),
       coverage.orphanedTasks.length > 5 ? `... and ${coverage.orphanedTasks.length - 5} more` : "",
@@ -316,8 +322,8 @@ function formatTraceabilityMatrixSummary(
   if (coverage.unimplementedRequirements.length > 0) {
     sections.push(
       "### ⚠️ Unimplemented Requirements",
-      ...coverage.unimplementedRequirements.slice(0, 5).map((reqId: string) => {
-        const req = matrix.businessRequirements.find((r: any) => r.id === reqId);
+      ...coverage.unimplementedRequirements.slice(0, 5).map((reqId) => {
+        const req = matrix.businessRequirements.find((r) => r.id === reqId);
         return `- ${req?.title || reqId}`;
       }),
       coverage.unimplementedRequirements.length > 5
@@ -357,20 +363,18 @@ function formatTraceabilityMatrixSummary(
   sections.push("## Sample Traceability Paths", "");
 
   // Show a few complete traceability paths
-  matrix.businessRequirements.slice(0, 3).forEach((req: any, index: number) => {
-    const relatedFeatures = matrix.features.filter((f: any) =>
+  matrix.businessRequirements.slice(0, 3).forEach((req, index) => {
+    const relatedFeatures = matrix.features.filter((f) =>
       matrix.traceabilityLinks.some(
-        (link: any) => link.fromRequirementId === req.id && link.toRequirementId === f.id
+        (link) => link.fromRequirementId === req.id && link.toRequirementId === f.id
       )
     );
 
     if (relatedFeatures.length > 0) {
       const feature = relatedFeatures[0];
-      const relatedUseCases = matrix.useCases.filter(
-        (uc: any) => uc.parentFeatureId === feature.id
-      );
-      const relatedTasks = matrix.tasks.filter((task: any) =>
-        task.implementsFeatures.includes(feature.id)
+      const relatedUseCases = matrix.useCases.filter((uc) => uc.parentFeatureId === feature.id);
+      const relatedTasks = matrix.tasks.filter((task) =>
+        task.implementsFeatures?.includes(feature.id)
       );
 
       sections.push(

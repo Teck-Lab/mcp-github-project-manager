@@ -1,6 +1,9 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import type { InsightRole, InsightSeverity } from "../../domain/insights/types";
 import { InputSanitizer } from "../../services/utils/InputSanitizer";
+import { agentWorkTool } from "../tools/compound/tools/agent_work/schema";
+import { insightsTool } from "../tools/compound/tools/insights/schema";
 
 /**
  * Reusable MCP prompt templates.
@@ -350,8 +353,168 @@ function registerTriageIssue(server: McpServer): void {
   );
 }
 
+/** `projectId` argument of the role prompts: a GitHub Project node id, never free text. */
+const rolePromptArgs = z.object({
+  projectId: z
+    .string()
+    .regex(/^[\w-]+$/, "must be a GitHub Project node id")
+    .optional()
+    .describe("GitHub Project node id; omit to use the server's PROJECT_ID."),
+  agentId: z
+    .string()
+    .regex(/^[\w.:-]+$/, "must be a registered agent id")
+    .optional()
+    .describe("Your registered agent id (used by worker_loop and review_queue)."),
+});
+
+/** Shown in a step when the caller did not pass its agent id. */
+const AGENT_ID_PLACEHOLDER = "<your agent id>";
+
+/** An `agent_work` call, validated against the tool's schema now, written as a step would send it. */
+function agentWorkCall(input: Record<string, unknown> & { action: string }): string {
+  agentWorkTool.schema.parse(input);
+  return `agent_work ${JSON.stringify(input)}`;
+}
+
+/**
+ * An `insights list` call for `role`, validated against the tool's schema now so a
+ * prompt can never tell an agent to send a call the server would reject.
+ */
+function insightsListCall(
+  role: InsightRole,
+  projectId: string | undefined,
+  minSeverity?: InsightSeverity,
+  agentId?: string
+): string {
+  const input = {
+    action: "list" as const,
+    role,
+    ...(minSeverity ? { minSeverity } : {}),
+    ...(projectId ? { projectId } : {}),
+    ...(agentId ? { agentId } : {}),
+  };
+  insightsTool.schema.parse(input);
+  return `insights ${JSON.stringify(input)}`;
+}
+
+/** The `projectId` a step names when the prompt was given one; empty otherwise (the server's PROJECT_ID applies). */
+function projectNote(projectId: string | undefined): string {
+  return projectId ? ` with projectId \`${projectId}\`` : "";
+}
+
+interface RolePrompt {
+  name: string;
+  title: string;
+  description: string;
+  /** The numbered steps; each names the exact tool call. */
+  steps: (projectId: string | undefined, agentId: string | undefined) => string[];
+}
+
+const ROLE_PROMPTS: readonly RolePrompt[] = [
+  {
+    name: "pm_standup",
+    title: "PM standup",
+    description:
+      "Prepare a standup: what needs the PM's attention, sprint state, and what shipped.",
+    steps: (projectId) => [
+      `Call ${insightsListCall("pm", projectId)} and read every item: each carries evidence and ready-to-send next calls.`,
+      `Call \`manage_sprints.get_current\` for the running sprint and \`analytics.project_summary\` for the project totals${projectNote(projectId)}.`,
+      "Write the standup: blocked or at-risk work first (from the insights), then sprint progress, then what changed since yesterday. Name each issue by number.",
+      `Acknowledge an insight you have handled with \`insights.ack\` as the pm role (${JSON.stringify({ action: "ack", role: "pm", insightId: "<id from the list>" })}); it stays visible to the other roles. Never ack one you have not acted on.`,
+    ],
+  },
+  {
+    name: "sprint_planning",
+    title: "Sprint planning",
+    description: "Plan the next sprint from capacity, backlog priority and current delivery risk.",
+    steps: (projectId) => [
+      `Call ${insightsListCall("em", projectId)} to see delivery and flow risks before committing scope.`,
+      "Call `ai_plan.calculate_capacity` for the team's capacity and `ai_plan.prioritize_backlog` for the ranked backlog.",
+      "Call `ai_plan.suggest_composition` to propose the sprint; check it against the capacity and the risks above.",
+      "Present the proposed scope, what was left out and why. Create the sprint with `manage_sprints.create` and add the issues with `manage_sprints.add_issues` only after the user approves.",
+    ],
+  },
+  {
+    name: "exec_status",
+    title: "Executive status",
+    description: "A short executive status: delivery risk, milestones and fleet health.",
+    steps: (projectId) => [
+      `Call ${insightsListCall("exec", projectId, "high")} for the high and critical items only.`,
+      `Call \`analytics.project_summary\`${projectNote(projectId)} and \`manage_milestones.get_overdue\` and \`manage_milestones.get_upcoming\`.`,
+      "Write at most ten lines: overall status (on track, at risk, off track), the top risks with a date or number each, and the decision you need from the reader, if any.",
+    ],
+  },
+  {
+    name: "fleet_triage",
+    title: "Fleet triage",
+    description:
+      "Triage the agent fleet: stale agents, stuck claims, exhausted budgets, unowned work.",
+    steps: (projectId) => [
+      `Call ${insightsListCall("orchestrator", projectId)} and handle the items in order.`,
+      "Call `agent_manage.get_swarm_status` to see every agent's state, claim and budget.",
+      "For a stale agent holding a claim, call `agent_manage.reclaim_stale`; for unowned ready work, `agent_manage.smart_assign`. Read the result of each call before the next.",
+      "Report what you changed, and what still needs a human (an exhausted budget, a repeated rejection).",
+    ],
+  },
+  {
+    name: "review_queue",
+    title: "Review queue",
+    description:
+      "Work through the review queue: validate each submitted work product, then approve or reject.",
+    steps: (projectId, agentId) => [
+      `Call ${insightsListCall("reviewer", projectId)} to see work waiting for review (review_pending), reviews past the SLA (review_queue_aging), stale pull requests (pr_stale), failing CI (pr_ci_red) and failing work products (work_product_failing).`,
+      `Call \`agent_manage.attention\`${projectNote(projectId)} and read \`swarm.reviewQueue.items\`: every task awaiting review, longest wait first, each with the exact reviewer calls.`,
+      `Take the next task with ${agentWorkCall({ action: "checkout_task", agentId: agentId ?? AGENT_ID_PLACEHOLDER, ...(projectId ? { projectId } : {}), reviewQueue: true })} and read its pull request with \`manage_prs.get\` and its reviews with \`manage_prs.list_reviews\`.`,
+      `Call ${agentWorkCall({ action: "validate_work_product", taskId: "42" })}, then ${agentWorkCall({ action: "approve_task", reviewerId: agentId ?? AGENT_ID_PLACEHOLDER, taskId: "42" })} or reject_task with feedback the author can act on (replace 42 with the task number). You cannot approve work you submitted yourself.`,
+      "Finish with the list of tasks you approved, rejected, and left waiting on something.",
+    ],
+  },
+];
+
+const WORKER_LOOP_PROMPT: RolePrompt = {
+  name: "worker_loop",
+  title: "Worker loop",
+  description:
+    "Run one pass of the worker loop: see your state, take or continue a task, heartbeat, submit for review.",
+  steps: (projectId, agentId) => {
+    const me = agentId ?? AGENT_ID_PLACEHOLDER;
+    return [
+      `Call \`agent_work.get_my_state\`: ${agentWorkCall({ action: "get_my_state", agentId: me })}. It shows the task you hold, your budget, whether your heartbeat is stale and any rework feedback, with the obvious next call.`,
+      `If you hold no task, call \`agent_work.checkout_task\`: ${agentWorkCall({ action: "checkout_task", agentId: me, ...(projectId ? { projectId } : {}) })}. Read the issue, its acceptance criteria and any rework feedback before you start.`,
+      `While you work, send \`agent_work.heartbeat\`: ${agentWorkCall({ action: "heartbeat", agentId: me, status: "working", progress: 50, progressSummary: "<what is done so far>" })} more often than the stale window, or your claim is reclaimed. Use status blocked with blockerDescription when you cannot continue.`,
+      `When the work is done and its pull request links the issue, call \`agent_work.submit_for_review\`: ${agentWorkCall({ action: "submit_for_review", agentId: me, taskId: "42", summary: "<what changed and how it was tested>" })} (replace 42 with your task number). Then wait for the verdict; do not complete the task yourself.`,
+      `Call ${insightsListCall("worker", projectId, undefined, me)} to see problems that concern you: your pull requests with failing CI or idle for days, your work products that will bounce, and your token budget running low.`,
+    ];
+  },
+};
+
+function registerRolePrompts(server: McpServer): void {
+  for (const prompt of [...ROLE_PROMPTS, WORKER_LOOP_PROMPT]) {
+    server.registerPrompt(
+      prompt.name,
+      { title: prompt.title, description: prompt.description, argsSchema: rolePromptArgs },
+      ({ projectId, agentId }) => ({
+        messages: [
+          {
+            role: "user" as const,
+            content: {
+              type: "text" as const,
+              text: [
+                `${prompt.title}. Do these steps in order; call each tool exactly as written.`,
+                "",
+                ...prompt.steps(projectId, agentId).map((step, index) => `${index + 1}. ${step}`),
+              ].join("\n"),
+            },
+          },
+        ],
+      })
+    );
+  }
+}
+
 /** Registers all reusable prompt templates on the given server. */
 export function registerPrompts(server: McpServer): void {
+  registerRolePrompts(server);
   registerReviewPrd(server);
   registerExplainTaskComplexity(server);
   registerSuggestIssueLabels(server);

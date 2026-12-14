@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
+import {
+  agentManageSchema,
+  agentWorkSchema,
+} from "../../../../infrastructure/tools/compound/tools";
 import { ToolRegistry } from "../../../../infrastructure/tools/ToolRegistry";
+import { must } from "../../../helpers/must";
 
 /**
  * Regression guard for a silent, total breakage.
@@ -40,7 +45,7 @@ describe("MCP tool schema generation", () => {
     const project = tools.find((t) => t.name === "manage_project");
     expect(project).toBeDefined();
 
-    const schema = project!.inputSchema as {
+    const schema = must(project, "manage_project tool").inputSchema as {
       required?: string[];
       properties: Record<string, { enum?: unknown[] }>;
     };
@@ -67,6 +72,55 @@ describe("MCP tool schema generation", () => {
         .map(([k]) => k);
       const wrong = defaulted.filter((k) => (schema.required ?? []).includes(k));
       expect(wrong, `${tool.name}: defaulted-but-required`).toEqual([]);
+    }
+  });
+});
+
+describe("agent compound schemas", () => {
+  it("requires action-specific agent_work arguments before execution", () => {
+    expect(() => agentWorkSchema.parse({ action: "complete_task", agentId: "agent-1" })).toThrow();
+
+    expect(agentWorkSchema.parse({ action: "checkout_task", agentId: "agent-1" })).toMatchObject({
+      action: "checkout_task",
+      agentId: "agent-1",
+      strategy: "highest_priority",
+    });
+  });
+
+  it("requires action-specific agent_manage arguments", () => {
+    expect(() => agentManageSchema.parse({ action: "deregister" })).toThrow();
+
+    expect(
+      agentManageSchema.parse({
+        action: "set_budget",
+        agentId: "agent-1",
+        totalTokens: 1000,
+        warningFraction: 0.75,
+      })
+    ).toMatchObject({
+      action: "set_budget",
+      agentId: "agent-1",
+      totalTokens: 1000,
+      warningFraction: 0.75,
+    });
+    // hardStop is not defaulted: re-setting the total must not silently re-enable a hard stop.
+    expect(
+      agentManageSchema.parse({ action: "set_budget", agentId: "agent-1", totalTokens: 1000 })
+    ).not.toHaveProperty("hardStop");
+  });
+
+  it("advertises action-specific MCP validation for agent compound tools", () => {
+    const tools = ToolRegistry.getInstance().getToolsForMCP();
+    for (const name of ["agent_work", "agent_manage"]) {
+      const schema = tools.find((tool) => tool.name === name)?.inputSchema as {
+        type?: string;
+        oneOf?: Array<{ required?: string[] }>;
+        properties?: Record<string, { enum?: string[] }>;
+      };
+
+      expect(schema.type).toBe("object");
+      expect(schema.properties?.action.enum?.length).toBeGreaterThan(1);
+      expect(schema.oneOf?.some((variant) => variant.required?.includes("agentId"))).toBe(true);
     }
   });
 });

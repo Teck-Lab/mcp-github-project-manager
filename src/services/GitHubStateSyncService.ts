@@ -1,7 +1,7 @@
 import { ResourceType, type SyncMetadata } from "../domain/resource-types";
 import type { ResourceCache } from "../infrastructure/cache/ResourceCache";
 import type { GitHubRepositoryFactory } from "../infrastructure/github/GitHubRepositoryFactory";
-import { type ILogger, Logger } from "../infrastructure/logger/index";
+import { getLogger, type ILogger } from "../infrastructure/logger";
 import type { FilePersistenceAdapter } from "../infrastructure/persistence/FilePersistenceAdapter";
 
 // SyncMetadata moved to domain/resource-types to break the infra->service cycle.
@@ -22,24 +22,30 @@ export interface SyncOptions {
   batchSize: number;
 }
 
+/** The subset of ResourceCache the sync service uses (structurally satisfied by ResourceCache). */
+export type SyncResourceCache = Pick<ResourceCache, "get" | "set">;
+
+/** The subset of FilePersistenceAdapter the sync service uses. */
+export type SyncMetadataStore = Pick<FilePersistenceAdapter, "loadMetadata" | "saveMetadata">;
+
 export class GitHubStateSyncService {
   private readonly logger: ILogger;
-  private readonly cache: ResourceCache;
-  private readonly persistence: FilePersistenceAdapter;
+  private readonly cache: SyncResourceCache;
+  private readonly persistence: SyncMetadataStore;
   private readonly factory: GitHubRepositoryFactory;
   private syncInProgress = false;
   private lastSyncTime?: Date;
 
   constructor(
     factory: GitHubRepositoryFactory,
-    cache: ResourceCache,
-    persistence: FilePersistenceAdapter,
+    cache: SyncResourceCache,
+    persistence: SyncMetadataStore,
     logger?: ILogger
   ) {
     this.factory = factory;
     this.cache = cache;
     this.persistence = persistence;
-    this.logger = logger ?? Logger.getInstance();
+    this.logger = logger ?? getLogger("GitHubStateSyncService");
   }
 
   /**
@@ -106,16 +112,16 @@ export class GitHubStateSyncService {
         // Brute-force: re-fetch everything regardless of freshness
         switch (type) {
           case ResourceType.PROJECT:
-            await this.syncProjects(forceSync);
+            await this.syncProjects();
             break;
           case ResourceType.MILESTONE:
-            await this.syncMilestones(forceSync);
+            await this.syncMilestones();
             break;
           case ResourceType.ISSUE:
-            await this.syncIssues(forceSync);
+            await this.syncIssues();
             break;
           case ResourceType.SPRINT:
-            await this.syncSprints(forceSync);
+            await this.syncSprints();
             break;
           default:
             this.logger.warn(`Unknown resource type for sync: ${type}`);
@@ -167,7 +173,7 @@ export class GitHubStateSyncService {
     }
 
     // If resource not in cache, needs sync
-    const cached = this.cache.get(metadata.resourceType, metadata.resourceId);
+    const cached = await this.cache.get(metadata.resourceType, metadata.resourceId);
     if (!cached) {
       return true;
     }
@@ -225,10 +231,12 @@ export class GitHubStateSyncService {
     const grouped = new Map<ResourceType, SyncMetadata[]>();
 
     for (const meta of metadata) {
-      if (!grouped.has(meta.resourceType)) {
-        grouped.set(meta.resourceType, []);
+      const group = grouped.get(meta.resourceType);
+      if (group) {
+        group.push(meta);
+      } else {
+        grouped.set(meta.resourceType, [meta]);
       }
-      grouped.get(meta.resourceType)!.push(meta);
     }
 
     return grouped;
@@ -299,8 +307,15 @@ export class GitHubStateSyncService {
         break;
       }
       case ResourceType.SPRINT: {
+        const projectId = this.factory.getConfig().projectId;
+        if (!projectId) {
+          this.logger.debug("Skipping sprint sync: no default projectId configured", {
+            resourceId,
+          });
+          break;
+        }
         const sprintRepo = this.factory.createSprintRepository();
-        const sprint = await sprintRepo.findById(resourceId);
+        const sprint = await sprintRepo.findById(resourceId, projectId);
         if (sprint) {
           await this.cache.set(type, resourceId, sprint);
           await this.updateMetadata(type, resourceId, sprint);
@@ -316,7 +331,7 @@ export class GitHubStateSyncService {
   private async updateMetadata(
     type: ResourceType,
     resourceId: string,
-    resource: any
+    resource: { updatedAt?: string; version?: number }
   ): Promise<void> {
     const metadata: SyncMetadata = {
       resourceId,
@@ -332,7 +347,7 @@ export class GitHubStateSyncService {
   /**
    * Sync all projects
    */
-  private async syncProjects(forceSync: boolean): Promise<void> {
+  private async syncProjects(): Promise<void> {
     const projectRepo = this.factory.createProjectRepository();
     const projects = await projectRepo.findAll();
 
@@ -345,7 +360,7 @@ export class GitHubStateSyncService {
   /**
    * Sync all milestones
    */
-  private async syncMilestones(forceSync: boolean): Promise<void> {
+  private async syncMilestones(): Promise<void> {
     const milestoneRepo = this.factory.createMilestoneRepository();
     const milestones = await milestoneRepo.findAll();
 
@@ -358,7 +373,7 @@ export class GitHubStateSyncService {
   /**
    * Sync all issues
    */
-  private async syncIssues(forceSync: boolean): Promise<void> {
+  private async syncIssues(): Promise<void> {
     const issueRepo = this.factory.createIssueRepository();
     const issues = await issueRepo.findAll();
 
@@ -371,9 +386,16 @@ export class GitHubStateSyncService {
   /**
    * Sync all sprints
    */
-  private async syncSprints(forceSync: boolean): Promise<void> {
+  private async syncSprints(): Promise<void> {
+    // Sprints are iterations of a specific project; without a configured
+    // project there is nothing to sync.
+    const projectId = this.factory.getConfig().projectId;
+    if (!projectId) {
+      this.logger.debug("Skipping sprint sync: no default projectId configured");
+      return;
+    }
     const sprintRepo = this.factory.createSprintRepository();
-    const sprints = await sprintRepo.findAll();
+    const sprints = await sprintRepo.findAll(undefined, projectId);
 
     for (const sprint of sprints) {
       await this.cache.set(ResourceType.SPRINT, sprint.id, sprint);

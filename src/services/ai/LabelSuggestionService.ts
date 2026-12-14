@@ -12,7 +12,7 @@
  * - Supports new label proposals when existing labels don't fit
  */
 
-import { generateObject } from "ai";
+import { Output } from "ai";
 import { z } from "zod";
 import type { ConfidenceFactors, ConfidenceTier, SectionConfidence } from "../../domain/ai-types";
 import type {
@@ -21,13 +21,19 @@ import type {
   LabelSuggestionResult,
   NewLabelProposal,
 } from "../../domain/issue-intelligence-types";
+import { logger } from "../../infrastructure/logger";
 import { InputSanitizer } from "../utils/InputSanitizer";
 import { AIServiceFactory } from "./AIServiceFactory";
 import { calculateWeightedScore, getConfidenceTier } from "./ConfidenceScorer";
+import type { AIContextLoader } from "./context/AIContextLoader";
 import {
-  formatLabelPrompt,
-  LABEL_SUGGESTION_SYSTEM_PROMPT,
-} from "./prompts/IssueIntelligencePrompts";
+  type AIResponseMeta,
+  markDegraded,
+  trackedGenerateText,
+  withAIMeta,
+} from "./context/response-meta";
+import { defaultPromptRegistry } from "./prompts";
+import { ISSUE_PROMPT_IDS, labelPromptVariables } from "./prompts/IssueIntelligencePrompts";
 
 // ============================================================================
 // Zod Schemas for AI Response Validation
@@ -90,6 +96,9 @@ const DEFAULT_CONFIG: LabelSuggestionConfig = {
 // LabelSuggestionService Implementation
 // ============================================================================
 
+/** Label suggestions with the response metadata (`meta.degraded` is true for the keyword fallback). */
+export type GroundedLabelSuggestionResult = LabelSuggestionResult & { meta: AIResponseMeta };
+
 /**
  * AI service for label suggestions with tiered confidence grouping.
  */
@@ -97,7 +106,15 @@ export class LabelSuggestionService {
   private aiFactory: AIServiceFactory;
   private config: LabelSuggestionConfig;
 
-  constructor(aiFactory?: AIServiceFactory, config?: Partial<LabelSuggestionConfig>) {
+  /**
+   * @param contextLoader when given, a request without `existingLabels` is
+   *   grounded on the real repository label catalog.
+   */
+  constructor(
+    aiFactory?: AIServiceFactory,
+    config?: Partial<LabelSuggestionConfig>,
+    private readonly contextLoader?: AIContextLoader
+  ) {
     this.aiFactory = aiFactory ?? AIServiceFactory.getInstance();
     this.config = {
       ...DEFAULT_CONFIG,
@@ -118,6 +135,24 @@ export class LabelSuggestionService {
   async suggestLabels(params: {
     issueTitle: string;
     issueDescription: string;
+    /** The repository's labels; loaded from GitHub when omitted and a loader is configured. */
+    existingLabels?: Array<{ name: string; description?: string; color?: string }>;
+    issueHistory?: Array<{ labels: string[]; title: string }>;
+  }): Promise<GroundedLabelSuggestionResult> {
+    const { value, meta } = await withAIMeta(async () => {
+      let existingLabels = params.existingLabels;
+      if (!existingLabels?.length && this.contextLoader) {
+        const grounding = await this.contextLoader.load({ labels: true, budgetTokens: 2000 });
+        existingLabels = grounding.labelEntries;
+      }
+      return this.runSuggestion({ ...params, existingLabels: existingLabels ?? [] });
+    });
+    return { ...value, meta };
+  }
+
+  private async runSuggestion(params: {
+    issueTitle: string;
+    issueDescription: string;
     existingLabels: Array<{ name: string; description?: string; color?: string }>;
     issueHistory?: Array<{ labels: string[]; title: string }>;
   }): Promise<LabelSuggestionResult> {
@@ -126,27 +161,31 @@ export class LabelSuggestionService {
 
     if (!model) {
       // Fallback when AI unavailable
+      markDegraded("no AI model configured: keyword-matching fallback");
       return this.getFallbackSuggestions(params);
     }
 
     try {
-      const result = await generateObject({
+      const result = await trackedGenerateText({
         model,
-        system: LABEL_SUGGESTION_SYSTEM_PROMPT,
-        prompt: formatLabelPrompt({
-          issueTitle: InputSanitizer.sanitizeIssueContent(params.issueTitle),
-          issueDescription: InputSanitizer.sanitizeIssueContent(params.issueDescription),
-          existingLabels: params.existingLabels,
-          issueHistory: params.issueHistory,
-        }),
-        schema: AILabelResponseSchema,
+        instructions: defaultPromptRegistry.render(ISSUE_PROMPT_IDS.labelSuggestionSystem),
+        prompt: defaultPromptRegistry.render(
+          ISSUE_PROMPT_IDS.labelSuggestionUser,
+          labelPromptVariables({
+            issueTitle: InputSanitizer.sanitizeIssueContent(params.issueTitle),
+            issueDescription: InputSanitizer.sanitizeIssueContent(params.issueDescription),
+            existingLabels: params.existingLabels,
+            issueHistory: params.issueHistory,
+          })
+        ),
+        output: Output.object({ schema: AILabelResponseSchema }),
         temperature: 0.3, // Low temperature for consistent labeling
       });
 
-      return this.formatLabelResult(result.object, params);
+      return this.formatLabelResult(result.output, params);
     } catch (error) {
       // Fallback on AI error
-      console.error("Label suggestion AI call failed:", error);
+      logger.error("Label suggestion AI call failed:", error);
       return this.getFallbackSuggestions(params);
     }
   }
@@ -172,7 +211,11 @@ export class LabelSuggestionService {
     for (const suggestion of aiResult.suggestions) {
       const labelSuggestion: LabelSuggestion = {
         label: suggestion.label,
-        isExisting: suggestion.isExisting,
+        // The model's claim is checked against the real catalog when there is one.
+        isExisting:
+          params.existingLabels.length > 0
+            ? params.existingLabels.some((l) => l.name === suggestion.label)
+            : suggestion.isExisting,
         confidence: suggestion.confidence,
         rationale: suggestion.rationale,
         matchedPatterns: suggestion.matchedPatterns,

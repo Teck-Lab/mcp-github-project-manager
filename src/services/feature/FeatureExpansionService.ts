@@ -1,6 +1,5 @@
-import { generateObject } from "ai";
+import { generateText, Output } from "ai";
 import { v4 as uuidv4 } from "uuid";
-import { z } from "zod";
 import {
   type AITask,
   AITaskSchema,
@@ -9,14 +8,12 @@ import {
   type TaskDependency,
   TaskPriority,
   TaskStatus,
-} from "../../domain/ai-types.js";
-import { type ILogger, Logger } from "../../infrastructure/logger";
-import { AIServiceFactory } from "../ai/AIServiceFactory.js";
-import {
-  FEATURE_PROMPT_CONFIGS,
-  formatFeaturePrompt,
-} from "../ai/prompts/FeatureAdditionPrompts.js";
-import { TaskGenerationService } from "../TaskGenerationService.js";
+} from "../../domain/ai-types";
+import { getLogger, type ILogger } from "../../infrastructure/logger";
+import { AIServiceFactory } from "../ai/AIServiceFactory";
+import { defaultPromptRegistry } from "../ai/prompts";
+import { FEATURE_PROMPT_CONFIGS } from "../ai/prompts/FeatureAdditionPrompts";
+import { TaskGenerationService } from "../TaskGenerationService";
 import { InputSanitizer } from "../utils/InputSanitizer";
 import { safeCall } from "../utils/safeCall";
 
@@ -39,12 +36,12 @@ export class FeatureExpansionService {
    * @param taskService - Optional injected TaskGenerationService for dependency detection.
    *   Falls back to a new instance using the provided aiFactory when omitted.
    * @param logger - Logger instance for diagnostics. When omitted, defaults to
-   *   the global singleton via `Logger.getInstance()`.
+   *   a prefixed console logger via `getLogger()`.
    */
   constructor(aiFactory?: AIServiceFactory, taskService?: TaskGenerationService, logger?: ILogger) {
     this.aiFactory = aiFactory ?? AIServiceFactory.getInstance();
     this.taskService = taskService ?? new TaskGenerationService(this.aiFactory);
-    this.logger = logger ?? Logger.getInstance();
+    this.logger = logger ?? getLogger("FeatureExpansionService");
   }
 
   /**
@@ -52,7 +49,7 @@ export class FeatureExpansionService {
    */
   async expandFeatureToTasks(params: {
     feature: FeatureRequirement;
-    systemContext?: any;
+    systemContext?: Record<string, unknown>;
     integrationPoints?: string[];
     teamSkills?: string[];
   }): Promise<FeatureExpansionResult> {
@@ -63,11 +60,11 @@ export class FeatureExpansionService {
       if (!model) {
         this.logger.error("Feature expansion failed: AI service is not available");
         throw new Error(
-          "AI service is not available. Please configure at least one AI provider (ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY, or PERPLEXITY_API_KEY)."
+          "AI service is not available. Please configure at least one AI provider (ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY, PERPLEXITY_API_KEY, or GOOGLE_VERTEX_PROJECT with Application Default Credentials)."
         );
       }
 
-      const prompt = formatFeaturePrompt(config.userPrompt, {
+      const prompt = defaultPromptRegistry.render(config.userPromptId, {
         featureTitle: InputSanitizer.sanitizeText(params.feature.title),
         featureDescription: InputSanitizer.sanitizeIssueContent(params.feature.description),
         userStories: params.feature.userStories.join("\n"),
@@ -78,17 +75,17 @@ export class FeatureExpansionService {
         integrationPoints: params.integrationPoints?.join(", ") || "No specific integration points",
       });
 
-      const result = await generateObject({
+      const result = await generateText({
         model,
-        system: config.systemPrompt,
+        instructions: defaultPromptRegistry.render(config.systemPromptId),
         prompt,
-        schema: z.array(AITaskSchema),
+        output: Output.array({ element: AITaskSchema }),
         maxOutputTokens: config.maxTokens,
         temperature: config.temperature,
       });
 
       // Enrich tasks with metadata
-      const tasks = result.object.map((task) => ({
+      const tasks = result.output.map((task) => ({
         ...task,
         id: task.id || uuidv4(),
         status: TaskStatus.PENDING,

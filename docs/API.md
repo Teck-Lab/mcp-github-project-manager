@@ -13,7 +13,10 @@ This document provides API reference documentation for the key services and infr
    - [AIResiliencePolicy](#airesiliencepolicy)
    - [CorrelationContext](#correlationcontext)
    - [ResourceCache](#resourcecache)
-   - [TracingLogger](#tracinglogger)
+   - [ConsoleLogger](#consolelogger)
+   - [GitHubRequestExecutor](#githubrequestexecutor)
+   - [IdempotencyStore](#idempotencystore)
+   - [MutationAuditLog](#mutationauditlog)
 3. [Types](#types)
 4. [Configuration](#configuration)
 
@@ -26,6 +29,17 @@ This document provides API reference documentation for the key services and infr
 Factory for creating AI service instances with Vercel AI SDK. Provides model access, resilience features, and graceful degradation.
 
 **Location:** `src/services/ai/AIServiceFactory.ts`
+
+> **MCP sampling — scope of support.** The last-resort AI fallback uses the MCP
+> `sampling/createMessage` request: when no provider key is configured and the
+> client declares the sampling capability, the server routes the completion
+> back to the client. The 2026-07-28 MCP specification marks `roots` and
+> `sampling` as deprecated in favour of the elicitation flow, so this path is
+> intentionally kept at the 2025-era shape: it works with clients that
+> implement `sampling/createMessage` and is simply not offered to clients that
+> only implement the newer elicitation-based flow. A client without a sampling
+> capability gets the documented "no AI provider configured" failure instead
+> of a silent hang.
 
 #### Static Methods
 
@@ -219,90 +233,58 @@ if ('degraded' in result) {
 
 ### ProjectManagementService
 
-Thin facade (365 lines) for all project management operations. Delegates to 14 injected specialized services.
+Thin composition facade (121 lines, getters only) over 13 injected per-feature services. It has no methods of its own: callers go straight to the owning service.
 
 **Location:** `src/services/ProjectManagementService.ts`
 
-#### Constructor (Facade Pattern)
+#### Constructor
 
 ```typescript
 constructor(
-  factory: GitHubRepositoryFactory,
-  issueService: IssueService,
-  pullRequestService: PullRequestService,
-  milestoneService: MilestoneService,
-  sprintService: SprintPlanningService,
   subIssueService: SubIssueService,
+  milestoneService: MilestoneService,
+  sprintPlanningService: SprintPlanningService,
   projectStatusService: ProjectStatusService,
   templateService: ProjectTemplateService,
   linkingService: ProjectLinkingService,
+  issueService: IssueService,
+  roadmapService: RoadmapService,
   automationService: ProjectAutomationService,
+  pullRequestService: PullRequestService,
   fieldValueService: FieldValueService,
   labelService: LabelService,
-  iterationService: IterationService,
-  searchService: SearchService,
+  iterationService: IterationService
 )
 ```
 
-All methods delegate to the appropriate injected service. The PMS retains no inline business logic.
+#### Getters
 
-#### Key Methods
-
-##### createProject(params)
-
-Create a new GitHub project.
-
-```typescript
-async createProject(params: CreateProjectParams): Promise<Project>
-```
-
-##### getProject(projectId)
-
-Get project details.
-
-```typescript
-async getProject(projectId: string): Promise<Project | null>
-```
-
-##### updateProject(projectId, params)
-
-Update a project.
+| Getter | Service |
+|--------|---------|
+| `issues` | `IssueService` |
+| `subIssues` | `SubIssueService` |
+| `milestones` | `MilestoneService` |
+| `sprints` | `SprintPlanningService` |
+| `projects` | `ProjectStatusService` |
+| `templates` | `ProjectTemplateService` |
+| `linking` | `ProjectLinkingService` |
+| `roadmap` | `RoadmapService` |
+| `automation` | `ProjectAutomationService` |
+| `pullRequests` | `PullRequestService` |
+| `fieldValues` | `FieldValueService` |
+| `labels` | `LabelService` |
+| `iterations` | `IterationService` |
 
 ```typescript
-async updateProject(projectId: string, params: UpdateProjectParams): Promise<Project>
+const issue = await pms.issues.createIssue({ title: 'Bug' });
+const sprint = await pms.sprints.createSprint(params);
 ```
-
-##### createIssue(params)
-
-Create a new issue.
-
-```typescript
-async createIssue(params: CreateIssueParams): Promise<Issue>
-```
-
-##### createMilestone(params)
-
-Create a new milestone.
-
-```typescript
-async createMilestone(params: CreateMilestoneParams): Promise<Milestone>
-```
-
-##### createSprint(params)
-
-Create a new sprint.
-
-```typescript
-async createSprint(params: CreateSprintParams): Promise<Sprint>
-```
-
-**Note:** See `src/services/ProjectManagementService.ts` for the full list of delegated methods.
 
 ---
 
 ### Extracted Domain Services
 
-These services were extracted from ProjectManagementService and are injected via DI:
+These services are the per-feature building blocks behind the facade getters:
 
 #### PullRequestService
 
@@ -315,6 +297,10 @@ Manages pull request operations: create, list, get, merge, create review, list r
 **Location:** `src/services/FieldValueService.ts`
 
 Manages project field values: set field value, get field value, clear field value, list project fields, create/update project fields.
+
+Field values can be set for the field types GitHub's `ProjectV2CustomFieldType`
+covers: `TEXT`, `NUMBER`, `DATE`, `SINGLE_SELECT`, `MULTI_SELECT` and
+`ITERATION`.
 
 #### LabelService
 
@@ -332,31 +318,44 @@ Manages project iterations: configure iteration field, list iterations, get curr
 
 ### Agent Services
 
-Services supporting autonomous agent workflows:
+Services supporting autonomous agent workflows (all under `src/services/agent/`):
 
 #### TaskCheckoutService
 
-**Location:** `src/services/agents/TaskCheckoutService.ts`
+**Location:** `src/services/agent/TaskCheckoutService.ts`
 
 Manages agent task checkout/checkin lifecycle: checkout task, checkin task, get checkout status, list active checkouts.
 
 #### AgentContextService
 
-**Location:** `src/services/agents/AgentContextService.ts`
+**Location:** `src/services/agent/AgentContextService.ts`
 
 Generates task context for agents: get task context, get related context, get dependency context.
 
 #### WorkProductService
 
-**Location:** `src/services/agents/WorkProductService.ts`
+**Location:** `src/services/agent/WorkProductService.ts`
 
 Manages agent work products: submit work product, list work products, get work product.
 
 #### AgentBudgetService
 
-**Location:** `src/services/agents/AgentBudgetService.ts`
+**Location:** `src/services/agent/AgentBudgetService.ts`
 
 Tracks agent resource budgets: get budget, update budget, check budget, list budgets, reset budget.
+
+#### AgentMetricsService
+
+**Location:** `src/services/agent/AgentMetricsService.ts`
+
+Aggregate and per-agent orchestration metrics: throughput, cycle time, budget burn, staleness.
+
+#### AgentReclaimScheduler
+
+**Location:** `src/services/agent/AgentReclaimScheduler.ts`
+
+Server-side background sweep that reclaims tasks from agents whose heartbeat has
+gone stale and flags those agents `offline`.
 
 ---
 
@@ -783,79 +782,78 @@ const activeProjects = await cache.getByTag('active', 'project');
 
 ---
 
-### TracingLogger
+### ConsoleLogger
 
-Logger with correlation ID in every JSON log entry.
+Stderr logger (stdout is the MCP channel). Honors `LOG_LEVEL` and `LOG_FORMAT`; arguments pass through `redactSecrets()`.
 
-**Location:** `src/infrastructure/observability/TracingLogger.ts`
+**Location:** `src/infrastructure/logger/index.ts`
 
-#### Constructor
-
-```typescript
-constructor(context?: string)
-```
-
-**Parameters:**
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| context | string | Logger context name (e.g., service name) |
-
-#### Methods
-
-##### info(message, data?)
-
-Log info level message.
+#### Interface
 
 ```typescript
-info(message: string, data?: Record<string, unknown>): void
+interface ILogger {
+  debug(message: string, ...args: unknown[]): void;
+  info(message: string, ...args: unknown[]): void;
+  warn(message: string, ...args: unknown[]): void;
+  error(message: string, ...args: unknown[]): void;
+}
 ```
 
-##### warn(message, data?)
+Obtain one with `getLogger('MyService')` / `createLogger(prefix?)`; `logger` is the shared default instance. `NoopLogger` discards everything.
 
-Log warning level message.
-
-```typescript
-warn(message: string, data?: Record<string, unknown>): void
-```
-
-##### error(message, error?, data?)
-
-Log error level message.
-
-```typescript
-error(message: string, error?: Error, data?: Record<string, unknown>): void
-```
-
-##### debug(message, data?)
-
-Log debug level message.
-
-```typescript
-debug(message: string, data?: Record<string, unknown>): void
-```
-
-**Log format:**
+**JSON format (`LOG_FORMAT=json`):** one object per line, `correlationId` is the active trace's id (or `no-trace`):
 ```json
 {
-  "timestamp": "2024-01-31T12:00:00.000Z",
+  "timestamp": "2026-11-02T12:00:00.000Z",
   "level": "info",
   "correlationId": "uuid-from-trace",
-  "context": "MyService",
+  "operation": "manage_issues",
   "message": "Operation completed",
-  "data": { "key": "value" }
+  "data": { "key": "value" },
+  "durationMs": 12
 }
 ```
 
 **Example:**
 ```typescript
-const logger = new TracingLogger('MyService');
+const log = getLogger('MyService');
 
 await startTrace('operation', async () => {
-  logger.info('Starting operation', { input: data });
-  // ...
-  logger.info('Operation complete', { result: output });
+  log.info('Starting operation', { input: data });
+  log.info('Operation complete', { result: output });
 });
 ```
+
+---
+
+### GitHubRequestExecutor
+
+The one retry and rate-limit path for every GitHub call (REST and GraphQL). Gates each call on the shared `RateLimitManager` budget (`RATE_LIMIT_FLOOR`), retries retryable failures up to 3 attempts with GitHub-aware backoff, and converts terminal failures to structured errors. Shared per Octokit instance via `GitHubRequestExecutor.for(octokit)`.
+
+**Location:** `src/infrastructure/github/GitHubRequestExecutor.ts`
+
+```typescript
+run<T>(kind: 'graphql' | 'rest', operation: () => Promise<T>, context: string, cost?: number): Promise<T>
+graphql<T>(octokit, query: string, variables: Record<string, unknown>, context: string): Promise<T>
+```
+
+Credentials come from `resolveGitHubAuth()` (`infrastructure/github/auth/resolveGitHubAuth.ts`; six-tier chain, a complete GitHub App config outranks every token) and repositories are built with `GitHubRepositoryFactory.fromAuth(auth, owner, repo)`.
+
+---
+
+### IdempotencyStore
+
+Replays the first result of a create action for a repeated `idempotencyKey` (same key + same request fingerprint within the TTL, default 24 h). The same key with a different request raises `IdempotencyConflictError`. Only the creates listed in `isIdempotentCreate` honour the key. A result recovered from the audit log is returned as its summary.
+
+**Location:** `src/infrastructure/idempotency/IdempotencyStore.ts` (`getIdempotencyStore()` returns the shared instance)
+
+---
+
+### MutationAuditLog
+
+Builds redacted records of state-changing tool calls and hands them to a sink (JSONL file at `AUDIT_LOG_PATH`, default `.mcp-audit/mutations.jsonl`; on by default, `AUDIT_LOG_ENABLED=false` disables it). Created with `createMutationAuditLog(config, sink?)`; the container registers it and `ToolDispatcher` writes to it.
+
+**Location:** `src/infrastructure/observability/MutationAuditLog.ts`
 
 ---
 
@@ -918,17 +916,24 @@ type ResourceType =
 
 | Variable | Description | Required |
 |----------|-------------|----------|
-| GITHUB_TOKEN | GitHub personal access token | Yes |
+| GITHUB_TOKEN | GitHub personal access token (one of several credential options — see CONFIGURATION.md) | No |
+| GITHUB_OWNER | Repository owner | Yes |
+| GITHUB_REPO | Repository name | Yes |
+| GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, GITHUB_APP_INSTALLATION_ID | GitHub App installation auth (outranks the PAT when all three are set) | No |
 | ANTHROPIC_API_KEY | Anthropic API key for Claude models | No* |
 | OPENAI_API_KEY | OpenAI API key for GPT models | No* |
 | GOOGLE_API_KEY | Google API key for Gemini models | No* |
 | PERPLEXITY_API_KEY | Perplexity API key | No* |
-| AI_MAIN_MODEL | Main AI model (e.g., claude-3-5-sonnet-20241022) | No |
+| AI_MAIN_MODEL | Main AI model | No |
 | AI_RESEARCH_MODEL | Research AI model | No |
 | AI_FALLBACK_MODEL | Fallback AI model | No |
 | AI_PRD_MODEL | PRD generation AI model | No |
 
 *At least one AI provider key is required for AI features.
+
+There are **no default models** — a role with a key but no model is left
+unconfigured and the server warns rather than silently picking one. See
+[CONFIGURATION.md](CONFIGURATION.md) for the full environment reference.
 
 ### Model Configuration
 
@@ -945,8 +950,8 @@ Models are auto-detected based on name:
 ```bash
 GITHUB_TOKEN=ghp_xxxxx
 ANTHROPIC_API_KEY=sk-ant-xxxxx
-AI_MAIN_MODEL=claude-3-5-sonnet-20241022
-AI_FALLBACK_MODEL=gpt-4o
+AI_MAIN_MODEL=claude-sonnet-4-20250514
+AI_FALLBACK_MODEL=gpt-4o-mini
 ```
 
 ---
@@ -962,10 +967,12 @@ AI_FALLBACK_MODEL=gpt-4o
 | AIResiliencePolicy | `src/infrastructure/resilience/AIResiliencePolicy.ts` |
 | CorrelationContext | `src/infrastructure/observability/CorrelationContext.ts` |
 | ResourceCache | `src/infrastructure/cache/ResourceCache.ts` |
-| TracingLogger | `src/infrastructure/observability/TracingLogger.ts` |
+| ConsoleLogger | `src/infrastructure/logger/index.ts` |
+| GitHubRequestExecutor | `src/infrastructure/github/GitHubRequestExecutor.ts` |
+| IdempotencyStore | `src/infrastructure/idempotency/IdempotencyStore.ts` |
+| MutationAuditLog | `src/infrastructure/observability/MutationAuditLog.ts` |
 | DI Container | `src/container.ts` |
 
 ---
 
-*Generated: 2026-08-05*
-*MCP GitHub Project Manager v1.1.0*
+*Refreshed: 2026-11-02 — MCP GitHub Project Manager v3.0.0*

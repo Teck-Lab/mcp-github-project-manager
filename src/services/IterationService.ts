@@ -1,10 +1,17 @@
 import { ResourceNotFoundError, ResourceType } from "../domain/resource-types";
 import type { CustomField, ProjectItem } from "../domain/types";
-import type { GitHubRepositoryFactory } from "../infrastructure/github/GitHubRepositoryFactory";
 import type { FieldValueService } from "./FieldValueService";
 import type { ProjectLinkingService } from "./ProjectLinkingService";
 import type { ProjectTemplateService } from "./ProjectTemplateService";
 import { safeCall } from "./utils/safeCall";
+
+/** Outcome of assigning project items to an iteration; `success` is true only when every item was assigned. */
+export interface IterationAssignment {
+  success: boolean;
+  assignedCount: number;
+  assignedItemIds: string[];
+  failed: Array<{ itemId: string; reason: string }>;
+}
 
 /**
  * Service for managing GitHub Projects v2 iterations (sprints/cycles).
@@ -19,21 +26,18 @@ import { safeCall } from "./utils/safeCall";
  * Iterations are a built-in field type in GitHub Projects v2 that allow
  * time-boxed work management similar to sprints.
  *
- * Can be instantiated directly with a GitHubRepositoryFactory or via dependency injection.
+ * Can be instantiated directly with its sub-services or via dependency injection.
  */
 export class IterationService {
-  private readonly factory: GitHubRepositoryFactory;
   private readonly fieldValueService: FieldValueService;
   private readonly templateService: ProjectTemplateService;
   private readonly linkingService: ProjectLinkingService;
 
   constructor(
-    factory: GitHubRepositoryFactory,
     fieldValueService: FieldValueService,
     templateService: ProjectTemplateService,
     linkingService: ProjectLinkingService
   ) {
-    this.factory = factory;
     this.fieldValueService = fieldValueService;
     this.templateService = templateService;
     this.linkingService = linkingService;
@@ -173,7 +177,7 @@ export class IterationService {
     itemIds: string[];
     iterationId: string;
     fieldName?: string;
-  }): Promise<{ success: boolean; assignedCount: number }> {
+  }): Promise<IterationAssignment> {
     return safeCall(async () => {
       const fields = await this.templateService.listProjectFields({ projectId: data.projectId });
       const iterationField = fields.find(
@@ -184,7 +188,8 @@ export class IterationService {
         throw new ResourceNotFoundError(ResourceType.FIELD, data.fieldName || "iteration field");
       }
 
-      let assignedCount = 0;
+      const assignedItemIds: string[] = [];
+      const failed: Array<{ itemId: string; reason: string }> = [];
 
       for (const itemId of data.itemIds) {
         try {
@@ -194,13 +199,18 @@ export class IterationService {
             fieldId: iterationField.id,
             value: { iterationId: data.iterationId },
           });
-          assignedCount++;
-        } catch {
-          // Continue with other items on failure
+          assignedItemIds.push(itemId);
+        } catch (error) {
+          failed.push({ itemId, reason: error instanceof Error ? error.message : String(error) });
         }
       }
 
-      return { success: assignedCount > 0, assignedCount };
+      return {
+        success: failed.length === 0,
+        assignedCount: assignedItemIds.length,
+        assignedItemIds,
+        failed,
+      };
     });
   }
 }

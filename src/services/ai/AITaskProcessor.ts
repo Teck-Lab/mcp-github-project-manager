@@ -1,4 +1,4 @@
-import { generateObject, generateText } from "ai";
+import { type LanguageModel, Output } from "ai";
 import { v4 as uuidv4 } from "uuid";
 import { z } from "zod";
 import {
@@ -20,16 +20,31 @@ import { type ILogger, Logger } from "../../infrastructure/logger";
 import { InputSanitizer } from "../utils/InputSanitizer";
 import { AIServiceFactory } from "./AIServiceFactory";
 import { ConfidenceScorer } from "./ConfidenceScorer";
-import { CONFIDENCE_PROMPT_CONFIGS, withConfidenceAssessment } from "./prompts/ConfidencePrompts";
-import { formatPrompt, PRD_PROMPT_CONFIGS } from "./prompts/PRDGenerationPrompts";
-import { formatTaskPrompt, TASK_PROMPT_CONFIGS } from "./prompts/TaskGenerationPrompts";
+import { AIServiceError, currentRecorder, trackedGenerateText } from "./context/response-meta";
+import { defaultPromptRegistry } from "./prompts";
+import { CONFIDENCE_PROMPT_IDS, withConfidenceAssessment } from "./prompts/ConfidencePrompts";
+import { PRD_PROMPT_CONFIGS } from "./prompts/PRDGenerationPrompts";
+import { TASK_PROMPT_CONFIGS } from "./prompts/TaskGenerationPrompts";
+
+/** `LanguageModel` is either a gateway model id string or a model object. */
+function modelIdOf(model: LanguageModel): string {
+  return typeof model === "string" ? model : model.modelId;
+}
+
+/** A subtask produced by AI task expansion (or its deterministic fallback). */
+export interface GeneratedSubtask {
+  id: string;
+  title: string;
+  description: string;
+  complexity: number;
+  estimatedHours: number;
+}
 
 /**
  * Core AI Task Processor using Vercel AI SDK
  */
 export class AITaskProcessor {
   private aiFactory: AIServiceFactory;
-  private confidenceScorer: ConfidenceScorer;
   private readonly logger: ILogger;
 
   /**
@@ -41,14 +56,22 @@ export class AITaskProcessor {
   constructor(aiFactory?: AIServiceFactory, logger?: ILogger) {
     this.aiFactory = aiFactory ?? AIServiceFactory.getInstance();
     this.logger = logger ?? Logger.getInstance();
-    this.confidenceScorer = new ConfidenceScorer();
+  }
+
+  /** An `AI_UNAVAILABLE` error, also noted on the ambient AI operation (so its meta says degraded). */
+  private unavailable(message: string): AIServiceError {
+    const error = new AIServiceError("AI_UNAVAILABLE", message);
+    currentRecorder()?.recordUnavailable(error);
+    return error;
   }
 
   /**
    * Get AI model with fallback logic
    */
-  private getModelWithFallback(preferredType?: "main" | "research" | "fallback" | "prd"): any {
-    let model = null;
+  private getModelWithFallback(
+    preferredType?: "main" | "research" | "fallback" | "prd"
+  ): LanguageModel {
+    let model: LanguageModel | null = null;
 
     if (preferredType) {
       model = this.aiFactory.getModel(preferredType);
@@ -61,14 +84,15 @@ export class AITaskProcessor {
     if (!model) {
       const { hasAnyProvider } = this.aiFactory.validateConfiguration();
       if (hasAnyProvider) {
-        throw new Error(
-          "AI provider key found but no model configured. " +
+        throw this.unavailable(
+          "AI provider credentials found but no model configured. " +
             'Set AI_MAIN_MODEL (e.g. "claude-sonnet-4-20250514", "gpt-4o-mini", "gemini-2.0-flash") ' +
             "or per-role models (AI_PRD_MODEL, AI_RESEARCH_MODEL, AI_FALLBACK_MODEL)."
         );
       }
-      throw new Error(
+      throw this.unavailable(
         "No AI provider configured. Set an API key (ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY, PERPLEXITY_API_KEY) " +
+          "or Gemini via Vertex AI (GOOGLE_VERTEX_PROJECT + Google Application Default Credentials) " +
           "and a model (AI_MAIN_MODEL), or use per-role config (AI_MAIN_PROVIDER + AI_MAIN_API_KEY + AI_MAIN_MODEL). " +
           "See docs/CONFIGURATION.md for OpenRouter, Ollama, and other provider examples."
       );
@@ -89,7 +113,7 @@ export class AITaskProcessor {
     const config = PRD_PROMPT_CONFIGS.generateFromIdea;
     const model = this.getModelWithFallback("prd");
 
-    const prompt = formatPrompt(config.userPrompt, {
+    const prompt = defaultPromptRegistry.render(config.userPromptId, {
       projectIdea: InputSanitizer.sanitizePRDContent(params.projectIdea),
       targetUsers: InputSanitizer.sanitizeText(params.targetUsers || "General users"),
       timeline: InputSanitizer.sanitizeText(params.timeline || "3-6 months"),
@@ -97,28 +121,30 @@ export class AITaskProcessor {
     });
 
     try {
-      const result = await generateObject({
+      const result = await trackedGenerateText({
         model,
-        system: config.systemPrompt,
+        instructions: defaultPromptRegistry.render(config.systemPromptId),
         prompt,
-        schema: PRDDocumentSchema,
+        output: Output.object({ schema: PRDDocumentSchema }),
         maxOutputTokens: config.maxTokens,
         temperature: config.temperature,
       });
 
       // Add AI metadata
-      const prd = result.object;
+      const prd = result.output;
       prd.id = uuidv4();
       prd.aiGenerated = true;
-      prd.aiMetadata = this.createAIMetadata(model.modelId, prompt);
+      prd.aiMetadata = this.createAIMetadata(modelIdOf(model), prompt);
       prd.createdAt = new Date().toISOString();
       prd.updatedAt = new Date().toISOString();
 
       return prd;
     } catch (error) {
       this.logger.error("Error generating PRD from idea", error);
-      throw new Error(
-        `Failed to generate PRD: ${error instanceof Error ? error.message : "Unknown error"}`
+      throw new AIServiceError(
+        "AI_CALL_FAILED",
+        `Failed to generate PRD: ${error instanceof Error ? error.message : "Unknown error"}`,
+        { cause: error }
       );
     }
   }
@@ -146,27 +172,27 @@ export class AITaskProcessor {
     const model = this.getModelWithFallback("prd");
 
     const prompt =
-      formatPrompt(prdConfig.userPrompt, {
+      defaultPromptRegistry.render(prdConfig.userPromptId, {
         projectIdea: InputSanitizer.sanitizePRDContent(params.projectIdea),
         targetUsers: InputSanitizer.sanitizeText(params.targetUsers || "General users"),
         timeline: InputSanitizer.sanitizeText(params.timeline || "3-6 months"),
         complexity: InputSanitizer.sanitizeText(params.complexity || "medium"),
-      }) + CONFIDENCE_PROMPT_CONFIGS.selfAssessmentSuffix;
+      }) + defaultPromptRegistry.render(CONFIDENCE_PROMPT_IDS.selfAssessmentSuffix);
 
     // Use schema with confidence assessment
     const PRDWithConfidenceSchema = withConfidenceAssessment(PRDDocumentSchema);
 
     try {
-      const result = await generateObject({
+      const result = await trackedGenerateText({
         model,
-        system: prdConfig.systemPrompt,
+        instructions: defaultPromptRegistry.render(prdConfig.systemPromptId),
         prompt,
-        schema: PRDWithConfidenceSchema,
+        output: Output.object({ schema: PRDWithConfidenceSchema }),
         maxOutputTokens: prdConfig.maxTokens + 500, // Extra tokens for confidence
         temperature: prdConfig.temperature,
       });
 
-      const generated = result.object;
+      const generated = result.output;
       const aiAssessment = generated.confidenceAssessment;
 
       // Calculate per-section confidence
@@ -223,7 +249,7 @@ export class AITaskProcessor {
         ...generated,
         id: uuidv4(),
         aiGenerated: true,
-        aiMetadata: this.createAIMetadata(model.modelId, prompt),
+        aiMetadata: this.createAIMetadata(modelIdOf(model), prompt),
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
@@ -240,8 +266,10 @@ export class AITaskProcessor {
       };
     } catch (error) {
       this.logger.error("Error generating PRD with confidence", error);
-      throw new Error(
-        `Failed to generate PRD: ${error instanceof Error ? error.message : "Unknown error"}`
+      throw new AIServiceError(
+        "AI_CALL_FAILED",
+        `Failed to generate PRD: ${error instanceof Error ? error.message : "Unknown error"}`,
+        { cause: error }
       );
     }
   }
@@ -257,32 +285,34 @@ export class AITaskProcessor {
     const config = PRD_PROMPT_CONFIGS.enhanceExisting;
     const model = this.getModelWithFallback("prd");
 
-    const prompt = formatPrompt(config.userPrompt, {
+    const prompt = defaultPromptRegistry.render(config.userPromptId, {
       currentPRD: InputSanitizer.sanitizePRDContent(params.currentPRD),
       enhancementType: InputSanitizer.sanitizeText(params.enhancementType),
       focusAreas: params.focusAreas?.join(", ") || "general improvements",
     });
 
     try {
-      const result = await generateObject({
+      const result = await trackedGenerateText({
         model,
-        system: config.systemPrompt,
+        instructions: defaultPromptRegistry.render(config.systemPromptId),
         prompt,
-        schema: PRDDocumentSchema,
+        output: Output.object({ schema: PRDDocumentSchema }),
         maxOutputTokens: config.maxTokens,
         temperature: config.temperature,
       });
 
-      const prd = result.object;
+      const prd = result.output;
       prd.aiGenerated = true;
-      prd.aiMetadata = this.createAIMetadata(model.modelId, prompt);
+      prd.aiMetadata = this.createAIMetadata(modelIdOf(model), prompt);
       prd.updatedAt = new Date().toISOString();
 
       return prd;
     } catch (error) {
       this.logger.error("Error enhancing PRD", error);
-      throw new Error(
-        `Failed to enhance PRD: ${error instanceof Error ? error.message : "Unknown error"}`
+      throw new AIServiceError(
+        "AI_CALL_FAILED",
+        `Failed to enhance PRD: ${error instanceof Error ? error.message : "Unknown error"}`,
+        { cause: error }
       );
     }
   }
@@ -294,28 +324,30 @@ export class AITaskProcessor {
     const config = PRD_PROMPT_CONFIGS.extractFeatures;
     const model = this.getModelWithFallback("main");
 
-    const prompt = formatPrompt(config.userPrompt, {
+    const prompt = defaultPromptRegistry.render(config.userPromptId, {
       prdContent: InputSanitizer.sanitizePRDContent(prdContent),
     });
 
     try {
-      const result = await generateObject({
+      const result = await trackedGenerateText({
         model,
-        system: config.systemPrompt,
+        instructions: defaultPromptRegistry.render(config.systemPromptId),
         prompt,
-        schema: z.array(FeatureRequirementSchema),
+        output: Output.array({ element: FeatureRequirementSchema }),
         maxOutputTokens: config.maxTokens,
         temperature: config.temperature,
       });
 
-      return result.object.map((feature) => ({
+      return result.output.map((feature) => ({
         ...feature,
         id: feature.id || uuidv4(),
       }));
     } catch (error) {
       this.logger.error("Error extracting features from PRD", error);
-      throw new Error(
-        `Failed to extract features: ${error instanceof Error ? error.message : "Unknown error"}`
+      throw new AIServiceError(
+        "AI_CALL_FAILED",
+        `Failed to extract features: ${error instanceof Error ? error.message : "Unknown error"}`,
+        { cause: error }
       );
     }
   }
@@ -332,28 +364,28 @@ export class AITaskProcessor {
     const config = TASK_PROMPT_CONFIGS.generateFromPRD;
     const model = this.getModelWithFallback("main");
 
-    const prompt = formatTaskPrompt(config.userPrompt, {
+    const prompt = defaultPromptRegistry.render(config.userPromptId, {
       prdContent: InputSanitizer.sanitizePRDContent(params.prdContent),
-      maxTasks: params.maxTasks || 30,
-      includeSubtasks: params.includeSubtasks || true,
-      autoEstimate: params.autoEstimate || true,
+      maxTasks: String(params.maxTasks || 30),
+      includeSubtasks: String(params.includeSubtasks || true),
+      autoEstimate: String(params.autoEstimate || true),
     });
     try {
-      const result = await generateObject({
+      const result = await trackedGenerateText({
         model,
-        system: config.systemPrompt,
+        instructions: defaultPromptRegistry.render(config.systemPromptId),
         prompt,
-        schema: z.array(AITaskSchema),
+        output: Output.array({ element: AITaskSchema }),
         maxOutputTokens: config.maxTokens,
         temperature: config.temperature,
       });
 
-      return result.object.map((task) => ({
+      return result.output.map((task) => ({
         ...task,
         id: task.id || uuidv4(),
         status: TaskStatus.PENDING,
         aiGenerated: true,
-        aiMetadata: this.createAIMetadata(model.modelId, prompt),
+        aiMetadata: this.createAIMetadata(modelIdOf(model), prompt),
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         subtasks: task.subtasks || [],
@@ -363,8 +395,10 @@ export class AITaskProcessor {
       }));
     } catch (error) {
       this.logger.error("Error generating tasks from PRD", error);
-      throw new Error(
-        `Failed to generate tasks: ${error instanceof Error ? error.message : "Unknown error"}`
+      throw new AIServiceError(
+        "AI_CALL_FAILED",
+        `Failed to generate tasks: ${error instanceof Error ? error.message : "Unknown error"}`,
+        { cause: error }
       );
     }
   }
@@ -386,10 +420,10 @@ export class AITaskProcessor {
     const config = TASK_PROMPT_CONFIGS.analyzeComplexity;
     const model = this.getModelWithFallback("main");
 
-    const prompt = formatTaskPrompt(config.userPrompt, {
+    const prompt = defaultPromptRegistry.render(config.userPromptId, {
       taskTitle: InputSanitizer.sanitizeTaskContent(params.taskTitle),
       taskDescription: InputSanitizer.sanitizeTaskContent(params.taskDescription),
-      currentEstimate: params.currentEstimate || "not provided",
+      currentEstimate: String(params.currentEstimate || "not provided"),
     });
 
     try {
@@ -401,16 +435,16 @@ export class AITaskProcessor {
         recommendations: z.array(z.string()),
       });
 
-      const result = await generateObject({
+      const result = await trackedGenerateText({
         model,
-        system: config.systemPrompt,
+        instructions: defaultPromptRegistry.render(config.systemPromptId),
         prompt,
-        schema: ComplexitySchema,
+        output: Output.object({ schema: ComplexitySchema }),
         maxOutputTokens: config.maxTokens,
         temperature: config.temperature,
       });
 
-      return result.object;
+      return result.output;
     } catch (error) {
       this.logger.error("Error analyzing task complexity", error);
       return {
@@ -431,15 +465,15 @@ export class AITaskProcessor {
     taskDescription: string;
     currentComplexity: number;
     maxDepth: number;
-  }): Promise<any[]> {
+  }): Promise<GeneratedSubtask[]> {
     const config = TASK_PROMPT_CONFIGS.expandTask;
     const model = this.getModelWithFallback("main");
 
-    const prompt = formatTaskPrompt(config.userPrompt, {
+    const prompt = defaultPromptRegistry.render(config.userPromptId, {
       taskTitle: InputSanitizer.sanitizeTaskContent(params.taskTitle),
       taskDescription: InputSanitizer.sanitizeTaskContent(params.taskDescription),
-      currentComplexity: params.currentComplexity,
-      maxDepth: params.maxDepth,
+      currentComplexity: String(params.currentComplexity),
+      maxDepth: String(params.maxDepth),
     });
 
     try {
@@ -454,16 +488,16 @@ export class AITaskProcessor {
         ),
       });
 
-      const result = await generateObject({
+      const result = await trackedGenerateText({
         model,
-        system: config.systemPrompt,
+        instructions: defaultPromptRegistry.render(config.systemPromptId),
         prompt,
-        schema: SubtaskSchema,
+        output: Output.object({ schema: SubtaskSchema }),
         maxOutputTokens: config.maxTokens,
         temperature: config.temperature,
       });
 
-      return result.object.subtasks.map((subtask) => ({
+      return result.output.subtasks.map((subtask) => ({
         id: uuidv4(),
         ...subtask,
       }));
@@ -508,15 +542,17 @@ export class AITaskProcessor {
     const config = TASK_PROMPT_CONFIGS.prioritizeTasks;
     const model = this.getModelWithFallback("main");
 
-    const prompt = formatTaskPrompt(config.userPrompt, {
-      taskList: params.tasks.map((t) => ({
-        id: t.id,
-        title: InputSanitizer.sanitizeTaskContent(t.title),
-        description: InputSanitizer.sanitizeTaskContent(t.description),
-      })),
+    const prompt = defaultPromptRegistry.render(config.userPromptId, {
+      taskList: JSON.stringify(
+        params.tasks.map((t) => ({
+          id: t.id,
+          title: InputSanitizer.sanitizeTaskContent(t.title),
+          description: InputSanitizer.sanitizeTaskContent(t.description),
+        }))
+      ),
       projectGoals: InputSanitizer.sanitizeText(params.projectGoals || "Deliver MVP quickly"),
       timeline: InputSanitizer.sanitizeText(params.timeline || "3 months"),
-      teamSize: params.teamSize || 3,
+      teamSize: String(params.teamSize || 3),
     });
 
     try {
@@ -529,17 +565,17 @@ export class AITaskProcessor {
         ),
       });
 
-      const result = await generateObject({
+      const result = await trackedGenerateText({
         model,
-        system: config.systemPrompt,
+        instructions: defaultPromptRegistry.render(config.systemPromptId),
         prompt,
-        schema: PrioritySchema,
+        output: Output.object({ schema: PrioritySchema }),
         maxOutputTokens: config.maxTokens,
         temperature: config.temperature,
       });
 
       // Map AI-assigned priorities onto input tasks by taskId
-      const priorityMap = new Map(result.object.priorities.map((p) => [p.taskId, p.priority]));
+      const priorityMap = new Map(result.output.priorities.map((p) => [p.taskId, p.priority]));
 
       return params.tasks.map((task, index) => ({
         ...task,
@@ -593,7 +629,7 @@ export class AITaskProcessor {
         return false;
       }
 
-      await generateText({
+      await trackedGenerateText({
         model,
         prompt: "Test connection",
         maxOutputTokens: 10,

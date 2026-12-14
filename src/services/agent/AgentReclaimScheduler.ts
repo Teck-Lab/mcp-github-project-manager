@@ -1,3 +1,4 @@
+import { countOf } from "../../domain/text";
 import { type ILogger, Logger } from "../../infrastructure/logger";
 import type { TaskCheckoutService } from "./TaskCheckoutService";
 
@@ -9,8 +10,6 @@ export interface AgentReclaimSchedulerConfig {
   enabled: boolean;
   /** Interval between sweeps in milliseconds. `<= 0` disables the loop. */
   intervalMs: number;
-  /** Heartbeat age (minutes) after which a working agent is considered stale. */
-  staleAfterMinutes: number;
   /**
    * Per-sweep time budget in milliseconds. A hung GitHub call must not park
    * the re-entrancy guard forever (which would turn every later sweep into a
@@ -23,7 +22,8 @@ export interface AgentReclaimSchedulerConfig {
  * Server-side self-healing loop for the agent swarm.
  *
  * Every `intervalMs`, the scheduler asks {@link TaskCheckoutService} to reclaim
- * tasks held by agents whose heartbeat has gone stale (e.g. a harness process
+ * tasks held by agents whose heartbeat has gone stale, each judged against the
+ * limit of its role in the team policy (e.g. a harness process
  * crashed, the laptop closed, the context window died). Reclaimed tasks return
  * to the unclaimed pool so another agent can pick them up, and the dead agent
  * is flagged `offline`.
@@ -82,7 +82,7 @@ export class AgentReclaimScheduler {
 
     this.logger.info(
       `[AgentReclaim] scheduler started — sweep every ${this.config.intervalMs}ms, ` +
-        `reclaim agents idle/stale after ${this.config.staleAfterMinutes}min`
+        "reclaim stale agents by their role's limit in the team policy"
     );
   }
 
@@ -107,28 +107,27 @@ export class AgentReclaimScheduler {
 
     this.sweeping = true;
     const timeoutMs = this.config.sweepTimeoutMs ?? 60_000;
-    // Timer handle is cleared when the race settles so a winning sweep does not
-    // leak a pending timeout (important under test timers / graceful shutdown).
-    let timeout: NodeJS.Timeout | undefined;
-    try {
-      // Race the sweep against a time budget so a hung GitHub call cannot park
-      // `sweeping` forever (every later sweep would become a no-op).
-      const result = await Promise.race([
-        this.checkoutService.reclaimStaleTasks(this.config.staleAfterMinutes),
-        new Promise<{ reclaimed: number; details: Array<{ agentId: string; taskId: string }> }>(
-          (_, reject) => {
-            timeout = setTimeout(
-              () => reject(new Error(`sweep timed out after ${timeoutMs}ms`)),
-              timeoutMs
-            );
-          }
-        ),
-      ]).finally(() => {
-        if (timeout) clearTimeout(timeout);
+    // The guard is released only when the underlying sweep settles — the timeout
+    // merely bounds how long this call waits and what it logs, so a slow sweep
+    // can never be overlapped by the next interval's sweep.
+    const sweep = this.checkoutService.reclaimStaleTasks();
+    void sweep
+      .catch(() => undefined)
+      .then(() => {
+        this.sweeping = false;
       });
+    let timeout: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timeout = setTimeout(
+        () => reject(new Error(`sweep timed out after ${timeoutMs}ms`)),
+        timeoutMs
+      );
+    });
+    try {
+      const result = await Promise.race([sweep, deadline]);
       if (result.reclaimed > 0) {
         this.logger.info(
-          `[AgentReclaim] reclaimed ${result.reclaimed} stale task(s)`,
+          `[AgentReclaim] reclaimed ${countOf(result.reclaimed, "stale task")}`,
           result.details
         );
       }
@@ -138,7 +137,7 @@ export class AgentReclaimScheduler {
       this.logger.warn("[AgentReclaim] sweep failed (will retry next interval)", error);
       return { reclaimed: 0 };
     } finally {
-      this.sweeping = false;
+      clearTimeout(timeout);
     }
   }
 }

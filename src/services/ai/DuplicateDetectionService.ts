@@ -10,19 +10,25 @@
  * Falls back to keyword-based detection when embedding API unavailable.
  */
 
-import { openai } from "@ai-sdk/openai";
-import { cosineSimilarity, embed, embedMany } from "ai";
-import { EmbeddingCache } from "../../cache/EmbeddingCache.js";
-import type { ConfidenceFactors, SectionConfidence } from "../../domain/ai-types.js";
+import { cosineSimilarity, type EmbeddingModel, embed, embedMany } from "ai";
+import { EmbeddingCache } from "../../cache/EmbeddingCache";
+import type { ConfidenceFactors, SectionConfidence } from "../../domain/ai-types";
 import type {
   DuplicateCandidate,
   DuplicateDetectionResult,
   DuplicateDetectionThresholds,
   IssueInput,
-} from "../../domain/issue-intelligence-types.js";
+} from "../../domain/issue-intelligence-types";
 import { type ILogger, Logger } from "../../infrastructure/logger";
 import { InputSanitizer } from "../utils/InputSanitizer";
-import { calculateWeightedScore, getConfidenceTier } from "./ConfidenceScorer.js";
+import { AIServiceFactory } from "./AIServiceFactory";
+import { calculateWeightedScore, getConfidenceTier } from "./ConfidenceScorer";
+import {
+  type AIResponseMeta,
+  currentRecorder,
+  markDegraded,
+  withAIMeta,
+} from "./context/response-meta";
 
 // ============================================================================
 // Constants
@@ -127,6 +133,16 @@ const DEFAULT_MAX_RESULTS = 10;
 // DuplicateDetectionService
 // ============================================================================
 
+export interface DetectDuplicatesParams {
+  issueTitle: string;
+  issueDescription: string;
+  existingIssues: IssueInput[];
+  maxResults?: number;
+}
+
+/** Duplicate candidates with the response metadata (`meta.degraded` is true for the keyword fallback). */
+export type GroundedDuplicateDetectionResult = DuplicateDetectionResult & { meta: AIResponseMeta };
+
 /**
  * Service for detecting duplicate issues using semantic similarity.
  *
@@ -138,6 +154,7 @@ export class DuplicateDetectionService {
   private embeddingCache: EmbeddingCache;
   private thresholds: DuplicateDetectionThresholds;
   private readonly logger: ILogger;
+  private readonly aiFactory: AIServiceFactory;
 
   /**
    * Create a new duplicate detection service.
@@ -145,10 +162,23 @@ export class DuplicateDetectionService {
    * @param thresholds - Optional custom confidence thresholds
    * @param logger - Optional logger instance for diagnostics
    */
-  constructor(thresholds?: Partial<DuplicateDetectionThresholds>, logger?: ILogger) {
+  constructor(
+    thresholds?: Partial<DuplicateDetectionThresholds>,
+    logger?: ILogger,
+    aiFactory?: AIServiceFactory
+  ) {
     this.embeddingCache = new EmbeddingCache();
     this.thresholds = { ...DEFAULT_THRESHOLDS, ...thresholds };
     this.logger = logger ?? Logger.getInstance();
+    this.aiFactory = aiFactory ?? AIServiceFactory.getInstance();
+  }
+
+  /** Embedding model resolved at call time; throws (→ keyword fallback) without a key. */
+  private requireEmbeddingModel(): EmbeddingModel {
+    const model = this.aiFactory.getEmbeddingModel();
+    if (!model) throw new Error("No embedding API key configured");
+    currentRecorder()?.recordModel(model);
+    return model;
   }
 
   /**
@@ -157,12 +187,14 @@ export class DuplicateDetectionService {
    * @param params - Detection parameters
    * @returns Tiered duplicate candidates with confidence
    */
-  async detectDuplicates(params: {
-    issueTitle: string;
-    issueDescription: string;
-    existingIssues: IssueInput[];
-    maxResults?: number;
-  }): Promise<DuplicateDetectionResult> {
+  async detectDuplicates(
+    params: DetectDuplicatesParams
+  ): Promise<GroundedDuplicateDetectionResult> {
+    const { value, meta } = await withAIMeta(() => this.runDetection(params));
+    return { ...value, meta };
+  }
+
+  private async runDetection(params: DetectDuplicatesParams): Promise<DuplicateDetectionResult> {
     const {
       issueTitle,
       issueDescription,
@@ -190,6 +222,9 @@ export class DuplicateDetectionService {
     } catch (error) {
       // Fallback to keyword-based detection
       this.logger.error("[DuplicateDetection] Embedding failed, using keyword fallback", error);
+      markDegraded(
+        `embedding similarity unavailable (${error instanceof Error ? error.message : String(error)}): keyword fallback`
+      );
       return this.getFallbackDetection({
         newIssueText,
         existingIssues,
@@ -262,7 +297,7 @@ export class DuplicateDetectionService {
    */
   private async getEmbedding(text: string): Promise<number[]> {
     const { embedding } = await embed({
-      model: openai.embedding("text-embedding-3-small"),
+      model: this.requireEmbeddingModel(),
       value: text,
     });
     return embedding;
@@ -297,7 +332,7 @@ export class DuplicateDetectionService {
     // Batch compute embeddings for uncached issues
     if (uncachedTexts.length > 0) {
       const { embeddings } = await embedMany({
-        model: openai.embedding("text-embedding-3-small"),
+        model: this.requireEmbeddingModel(),
         values: uncachedTexts,
       });
 

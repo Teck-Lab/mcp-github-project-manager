@@ -1,5 +1,5 @@
-import { generateObject } from "ai";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { generateText } from "ai";
+import { beforeEach, describe, expect, it, type Mocked, vi } from "vitest";
 import {
   type AITask,
   type FeatureRequirement,
@@ -12,6 +12,7 @@ import {
 import type { ContextualReferences } from "../../../domain/task-context-schemas";
 import { AIServiceFactory } from "../../../services/ai/AIServiceFactory";
 import { ContextualReferenceGenerator } from "../../../services/context/ContextualReferenceGenerator";
+import { partialFake, structuredOutputResult } from "../../helpers/aiFakes";
 
 // Mock the AI service factory
 vi.mock("../../../services/ai/AIServiceFactory", () => {
@@ -32,13 +33,18 @@ vi.mock("../../../services/ai/AIServiceFactory", () => {
 
 // Mock the ai package
 vi.mock("ai", () => ({
-  generateObject: vi.fn(),
+  generateText: vi.fn(),
+  Output: {
+    object: ({ schema }: { schema: unknown }) => ({ schema }),
+    array: ({ element }: { element: unknown }) => ({ element }),
+  },
 }));
 
 describe("ContextualReferenceGenerator", () => {
   let generator: ContextualReferenceGenerator;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let mockFactory: any;
+  let mockFactory: Mocked<
+    Pick<AIServiceFactory, "getBestAvailableModel" | "getMainModel" | "getFallbackModel">
+  >;
 
   // =========================================================================
   // Mock Data Fixtures
@@ -181,7 +187,9 @@ describe("ContextualReferenceGenerator", () => {
       getFallbackModel: vi.fn().mockReturnValue({ modelId: "fallback-model" }),
     };
 
-    (AIServiceFactory.getInstance as Mock).mockReturnValue(mockFactory);
+    vi.mocked(AIServiceFactory.getInstance).mockReturnValue(
+      partialFake<AIServiceFactory>(mockFactory)
+    );
 
     generator = new ContextualReferenceGenerator();
   });
@@ -193,31 +201,31 @@ describe("ContextualReferenceGenerator", () => {
   describe("generateReferences - AI available", () => {
     it("should generate references with AI when available", async () => {
       const mockReferences = createMockContextualReferences();
-      generateObject.mockResolvedValue({ object: mockReferences });
+      vi.mocked(generateText).mockResolvedValue(structuredOutputResult(mockReferences));
 
       const result = await generator.generateReferences(createMockTask(), createMockPRD());
 
       expect(result).toBeDefined();
-      expect(generateObject).toHaveBeenCalled();
+      expect(generateText).toHaveBeenCalled();
       expect(result?.prdSections).toHaveLength(1);
       expect(result?.relatedFeatures).toHaveLength(1);
     });
 
-    it("should pass correct config to generateObject", async () => {
+    it("should pass correct config to generateText", async () => {
       const mockReferences = createMockContextualReferences();
-      generateObject.mockResolvedValue({ object: mockReferences });
+      vi.mocked(generateText).mockResolvedValue(structuredOutputResult(mockReferences));
 
       const task = createMockTask();
       const prd = createMockPRD();
 
       await generator.generateReferences(task, prd);
 
-      expect(generateObject).toHaveBeenCalledWith(
+      expect(generateText).toHaveBeenCalledWith(
         expect.objectContaining({
           model: expect.objectContaining({ modelId: "test-model" }),
-          system: expect.any(String),
+          instructions: expect.any(String),
           prompt: expect.any(String),
-          schema: expect.any(Object),
+          output: expect.anything(),
           maxOutputTokens: expect.any(Number),
           temperature: expect.any(Number),
         })
@@ -226,7 +234,7 @@ describe("ContextualReferenceGenerator", () => {
 
     it("should handle string PRD input", async () => {
       const mockReferences = createMockContextualReferences();
-      generateObject.mockResolvedValue({ object: mockReferences });
+      vi.mocked(generateText).mockResolvedValue(structuredOutputResult(mockReferences));
 
       const task = createMockTask();
       const prdString = JSON.stringify(createMockPRD());
@@ -234,12 +242,12 @@ describe("ContextualReferenceGenerator", () => {
       const result = await generator.generateReferences(task, prdString);
 
       expect(result).toBeDefined();
-      expect(generateObject).toHaveBeenCalled();
+      expect(generateText).toHaveBeenCalled();
     });
 
     it("should include features in generation when provided", async () => {
       const mockReferences = createMockContextualReferences();
-      generateObject.mockResolvedValue({ object: mockReferences });
+      vi.mocked(generateText).mockResolvedValue(structuredOutputResult(mockReferences));
 
       const task = createMockTask();
       const prd = createMockPRD();
@@ -265,7 +273,7 @@ describe("ContextualReferenceGenerator", () => {
       const result = await generator.generateReferences(createMockTask(), createMockPRD());
 
       expect(result).toBeDefined();
-      expect(generateObject).not.toHaveBeenCalled();
+      expect(generateText).not.toHaveBeenCalled();
       expect(result?.prdSections).toBeDefined();
     });
 
@@ -526,7 +534,7 @@ describe("ContextualReferenceGenerator", () => {
 
   describe("generateReferences - error handling", () => {
     it("should handle AI errors gracefully and use fallback", async () => {
-      generateObject.mockRejectedValue(new Error("AI service error"));
+      vi.mocked(generateText).mockRejectedValue(new Error("AI service error"));
 
       const result = await generator.generateReferences(createMockTask(), createMockPRD());
 
@@ -536,7 +544,7 @@ describe("ContextualReferenceGenerator", () => {
     });
 
     it("should handle timeout errors", async () => {
-      generateObject.mockRejectedValue(new Error("timeout"));
+      vi.mocked(generateText).mockRejectedValue(new Error("timeout"));
 
       const result = await generator.generateReferences(createMockTask(), createMockPRD());
 
@@ -545,7 +553,7 @@ describe("ContextualReferenceGenerator", () => {
     });
 
     it("should handle malformed AI response", async () => {
-      generateObject.mockResolvedValue({ object: null });
+      vi.mocked(generateText).mockResolvedValue(structuredOutputResult(null));
 
       // This will use the null return from AI
       const result = await generator.generateReferences(createMockTask(), createMockPRD());
@@ -556,12 +564,12 @@ describe("ContextualReferenceGenerator", () => {
     });
 
     it("should handle AI returning partial data", async () => {
-      generateObject.mockResolvedValue({
-        object: {
+      vi.mocked(generateText).mockResolvedValue(
+        structuredOutputResult({
           prdSections: [],
           // Missing other fields
-        },
-      });
+        })
+      );
 
       const result = await generator.generateReferences(createMockTask(), createMockPRD());
 
@@ -823,7 +831,7 @@ describe("ContextualReferenceGenerator", () => {
   describe("additional edge cases", () => {
     it("should handle non-Error thrown objects in AI call", async () => {
       // Throw a non-Error object to cover the String(error) branch
-      generateObject.mockRejectedValue("string error");
+      vi.mocked(generateText).mockRejectedValue("string error");
 
       const result = await generator.generateReferences(createMockTask(), createMockPRD());
 
@@ -834,7 +842,7 @@ describe("ContextualReferenceGenerator", () => {
 
     it("should handle thrown number in AI call", async () => {
       // Throw a number to cover the String(error) branch
-      generateObject.mockRejectedValue(42);
+      vi.mocked(generateText).mockRejectedValue(42);
 
       const result = await generator.generateReferences(createMockTask(), createMockPRD());
 
@@ -849,7 +857,7 @@ describe("ContextualReferenceGenerator", () => {
   describe("error logging and fallback verification", () => {
     it("should write error message to stderr when AI call fails with Error", async () => {
       const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-      generateObject.mockRejectedValue(new Error("model overloaded"));
+      vi.mocked(generateText).mockRejectedValue(new Error("model overloaded"));
 
       await generator.generateReferences(createMockTask(), createMockPRD());
 
@@ -859,7 +867,10 @@ describe("ContextualReferenceGenerator", () => {
 
     it("should write stringified error to stderr for non-Error thrown values", async () => {
       const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-      generateObject.mockRejectedValue({ code: "RATE_LIMIT", detail: "too many requests" });
+      vi.mocked(generateText).mockRejectedValue({
+        code: "RATE_LIMIT",
+        detail: "too many requests",
+      });
 
       await generator.generateReferences(createMockTask(), createMockPRD());
 
@@ -870,7 +881,7 @@ describe("ContextualReferenceGenerator", () => {
     });
 
     it("should return complete ContextualReferences structure from fallback after AI error", async () => {
-      generateObject.mockRejectedValue(new Error("service unavailable"));
+      vi.mocked(generateText).mockRejectedValue(new Error("service unavailable"));
 
       const result = await generator.generateReferences(createMockTask(), createMockPRD());
 
@@ -888,8 +899,8 @@ describe("ContextualReferenceGenerator", () => {
       expect(Array.isArray(result?.externalReferences)).toBe(true);
     });
 
-    it("should handle generateObject returning undefined object", async () => {
-      generateObject.mockResolvedValue({ object: undefined });
+    it("should handle generateText returning undefined object", async () => {
+      vi.mocked(generateText).mockResolvedValue(structuredOutputResult(undefined));
 
       const result = await generator.generateReferences(createMockTask(), createMockPRD());
 
@@ -898,8 +909,8 @@ describe("ContextualReferenceGenerator", () => {
       expect(() => result).not.toThrow();
     });
 
-    it("should handle synchronous throw from generateObject", async () => {
-      generateObject.mockImplementation(() => {
+    it("should handle synchronous throw from generateText", async () => {
+      vi.mocked(generateText).mockImplementation(() => {
         throw new TypeError("Cannot read properties of undefined");
       });
 

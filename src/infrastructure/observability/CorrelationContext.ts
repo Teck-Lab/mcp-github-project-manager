@@ -17,6 +17,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { v4 as uuidv4 } from "uuid";
+import { redactSecretPatterns } from "../logger/redaction.js";
 
 /**
  * Context stored for each trace
@@ -48,9 +49,9 @@ export interface TraceContext {
    *
    * Mutable on purpose: AI middleware increments it in-process as calls happen,
    * and the tool dispatcher debits the agent's budget ONCE at the end. Debiting
-   * per AI call would mean a GitHub read-modify-write round trip per LLM call
-   * (AgentStore is GitHub-backed and does not lock), which is both slow and
-   * prone to lost updates under concurrency.
+   * per AI call would mean a GitHub round trip per LLM call (AgentStore is
+   * GitHub-backed: each registry write is a read plus a compare-and-swap
+   * commit), which is both slow and a needless source of write contention.
    */
   usage?: { tokens: number };
 }
@@ -142,5 +143,5 @@ function logTraceEvent(
     }
   }
 
-  process.stderr.write(`[TRACE] ${JSON.stringify(logEntry)}\n`);
+  process.stderr.write(`[TRACE] ${redactSecretPatterns(JSON.stringify(logEntry))}\n`);
 }

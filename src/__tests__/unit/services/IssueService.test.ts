@@ -2,12 +2,17 @@ import { beforeEach, describe, expect, it, type Mocked, vi } from "vitest";
 import { ResourceStatus } from "../../../domain/resource-types";
 import type { Issue } from "../../../domain/types";
 import type { GitHubRepositoryFactory } from "../../../infrastructure/github/GitHubRepositoryFactory";
+import type { GitHubDraftIssueRepository } from "../../../infrastructure/github/repositories/GitHubDraftIssueRepository";
+import type { GitHubIssueCommentRepository } from "../../../infrastructure/github/repositories/GitHubIssueCommentRepository";
 import type { GitHubIssueRepository } from "../../../infrastructure/github/repositories/GitHubIssueRepository";
 import { IssueService } from "../../../services/IssueService";
 
 // Mock tsyringe decorators
 vi.mock("tsyringe", () => ({
-  injectable: () => (target: any) => target,
+  injectable:
+    () =>
+    <T>(target: T) =>
+      target,
   inject: () => () => undefined,
 }));
 
@@ -15,6 +20,8 @@ describe("IssueService", () => {
   let service: IssueService;
   let mockFactory: Mocked<GitHubRepositoryFactory>;
   let mockIssueRepo: Mocked<GitHubIssueRepository>;
+  let mockCommentRepo: Mocked<GitHubIssueCommentRepository>;
+  let mockDraftRepo: Mocked<GitHubDraftIssueRepository>;
 
   const mockIssue: Issue = {
     id: "issue-1",
@@ -45,6 +52,7 @@ describe("IssueService", () => {
     // Create mock repositories
     mockIssueRepo = {
       findAll: vi.fn(),
+      findPage: vi.fn(),
       findById: vi.fn(),
       findByMilestone: vi.fn(),
       create: vi.fn(),
@@ -52,27 +60,25 @@ describe("IssueService", () => {
       delete: vi.fn(),
     } as unknown as Mocked<GitHubIssueRepository>;
 
-    // Create mock Octokit
-    const mockOctokit = {
-      rest: {
-        issues: {
-          createComment: vi.fn() as any,
-          updateComment: vi.fn() as any,
-          deleteComment: vi.fn() as any,
-          listComments: vi.fn() as any,
-        },
-      },
-    };
+    mockCommentRepo = {
+      create: vi.fn(),
+      update: vi.fn(),
+      delete: vi.fn(),
+      list: vi.fn(),
+    } as unknown as Mocked<GitHubIssueCommentRepository>;
 
-    // Create mock factory
+    mockDraftRepo = {
+      create: vi.fn(),
+      update: vi.fn(),
+      delete: vi.fn(),
+    } as unknown as Mocked<GitHubDraftIssueRepository>;
+
     mockFactory = {
       createIssueRepository: vi.fn().mockReturnValue(mockIssueRepo),
-      getConfig: vi.fn().mockReturnValue({ owner: "test-owner", repo: "test-repo" }),
-      getOctokit: vi.fn().mockReturnValue(mockOctokit),
-      graphql: vi.fn(),
+      createIssueCommentRepository: vi.fn().mockReturnValue(mockCommentRepo),
+      createDraftIssueRepository: vi.fn().mockReturnValue(mockDraftRepo),
     } as unknown as Mocked<GitHubRepositoryFactory>;
 
-    // Create service with mock factory
     service = new IssueService(mockFactory);
   });
 
@@ -117,51 +123,115 @@ describe("IssueService", () => {
     });
   });
 
+  describe("createIssue issue type", () => {
+    const nativeBug = { id: "IT_1", name: "Bug", source: "native" as const };
+
+    it("sets the native issue type instead of adding a type label", async () => {
+      mockIssueRepo.create.mockResolvedValue({ ...mockIssue, labels: [] });
+      const setIssueType = vi.fn().mockResolvedValue(nativeBug);
+      Object.assign(mockIssueRepo, { setIssueType });
+
+      const result = await service.createIssue({
+        title: "Crash",
+        description: "d",
+        type: "Bug",
+      });
+
+      expect(mockIssueRepo.create).toHaveBeenCalledWith(expect.objectContaining({ labels: [] }));
+      expect(setIssueType).toHaveBeenCalledWith("1", "Bug");
+      expect(result.issueTypeName).toBe("Bug");
+      expect(result.labels).toEqual([]);
+    });
+
+    it("shows the type label on the returned issue when only the fallback applied", async () => {
+      mockIssueRepo.create.mockResolvedValue({ ...mockIssue, labels: [] });
+      Object.assign(mockIssueRepo, {
+        setIssueType: vi.fn().mockResolvedValue({ name: "Chore", source: "label" }),
+      });
+
+      const result = await service.createIssue({ title: "t", description: "d", type: "Chore" });
+
+      expect(result.labels).toEqual(["type:chore"]);
+      expect(result.issueTypeName).toBeUndefined();
+    });
+
+    it("names the created issue when the type write fails", async () => {
+      mockIssueRepo.create.mockResolvedValue({ ...mockIssue, number: 42 });
+      Object.assign(mockIssueRepo, {
+        setIssueType: vi.fn().mockRejectedValue(new Error("Bad credentials")),
+      });
+
+      await expect(
+        service.createIssue({ title: "t", description: "d", type: "Bug" })
+      ).rejects.toThrow(/Issue #42 was created but setting its type/);
+    });
+  });
+
   describe("listIssues", () => {
+    const page = (issues: Issue[], totalCount = issues.length) => ({
+      issues,
+      totalCount,
+      truncated: totalCount > issues.length,
+    });
+
     it("should return plain Issue array", async () => {
-      mockIssueRepo.findAll.mockResolvedValue([mockIssue, mockClosedIssue]);
+      mockIssueRepo.findPage.mockResolvedValue(page([mockIssue, mockClosedIssue]));
 
       const result = await service.listIssues({ status: "all" });
 
-      expect(result).toHaveLength(2);
-      // Services now return plain objects for MCP compatibility
-      expect(result[0]).toEqual(mockIssue);
-      expect(result[1]).toEqual(mockClosedIssue);
+      expect(result).toEqual([mockIssue, mockClosedIssue]);
     });
 
-    it("should filter by status", async () => {
-      mockIssueRepo.findAll.mockResolvedValue([mockIssue, mockClosedIssue]);
+    it("should push status, labels, assignee, milestone, sort and limit to GitHub", async () => {
+      mockIssueRepo.findPage.mockResolvedValue(page([]));
 
-      const openIssues = await service.listIssues({ status: "open" });
-      expect(openIssues).toHaveLength(1);
-      expect(openIssues[0].status).toBe(ResourceStatus.ACTIVE);
+      await service.listIssues({
+        status: "closed",
+        labels: ["bug"],
+        assignee: "user1",
+        milestone: "M_1",
+        sort: "updated",
+        direction: "asc",
+        limit: 250,
+      });
 
-      const closedIssues = await service.listIssues({ status: "closed" });
-      expect(closedIssues).toHaveLength(1);
-      expect(closedIssues[0].status).toBe(ResourceStatus.CLOSED);
+      expect(mockIssueRepo.findPage).toHaveBeenCalledWith({
+        state: "closed",
+        labels: ["bug"],
+        assignee: "user1",
+        milestoneId: "M_1",
+        sort: "updated",
+        direction: "asc",
+        limit: 250,
+      });
     });
 
-    it("should filter by labels", async () => {
-      mockIssueRepo.findAll.mockResolvedValue([mockIssue, mockClosedIssue]);
+    it("should default to open issues, newest first, 30 at a time", async () => {
+      mockIssueRepo.findPage.mockResolvedValue(page([]));
 
-      const result = await service.listIssues({ labels: ["bug"] });
-      expect(result).toHaveLength(1);
-      expect(result[0].labels).toContain("bug");
+      await service.listIssues();
+
+      expect(mockIssueRepo.findPage).toHaveBeenCalledWith(
+        expect.objectContaining({ state: "open", sort: "created", direction: "desc", limit: 30 })
+      );
     });
 
-    it("should filter by assignee", async () => {
-      mockIssueRepo.findAll.mockResolvedValue([mockIssue, mockClosedIssue]);
+    it("should ask for every status when status is all", async () => {
+      mockIssueRepo.findPage.mockResolvedValue(page([]));
 
-      const result = await service.listIssues({ assignee: "user1" });
-      expect(result).toHaveLength(1);
-      expect(result[0].assignees).toContain("user1");
+      await service.listIssues({ status: "all" });
+
+      expect(mockIssueRepo.findPage).toHaveBeenCalledWith(
+        expect.objectContaining({ state: "all" })
+      );
     });
 
-    it("should limit results", async () => {
-      mockIssueRepo.findAll.mockResolvedValue([mockIssue, mockClosedIssue]);
+    it("listIssuesPage should report totalCount and truncated", async () => {
+      mockIssueRepo.findPage.mockResolvedValue(page([mockIssue], 450));
 
-      const result = await service.listIssues({ limit: 1 });
-      expect(result).toHaveLength(1);
+      const result = await service.listIssuesPage({ limit: 1 });
+
+      expect(result).toEqual({ issues: [mockIssue], totalCount: 450, truncated: true });
     });
   });
 
@@ -226,134 +296,70 @@ describe("IssueService", () => {
     });
   });
 
-  describe("createIssueComment", () => {
-    it("should create a comment and return IssueComment", async () => {
-      const mockComment = {
-        id: 1,
-        body: "Test comment",
-        user: { login: "user1" },
-        created_at: "2024-01-01T00:00:00Z",
-        updated_at: "2024-01-01T00:00:00Z",
-      };
+  describe("issue comments", () => {
+    const comment = {
+      id: 1,
+      body: "Test comment",
+      user: "user1",
+      createdAt: "2024-01-01T00:00:00Z",
+      updatedAt: "2024-01-01T00:00:00Z",
+    };
 
-      const octokit = mockFactory.getOctokit() as any;
-      octokit.rest.issues.createComment.mockResolvedValue({ data: mockComment });
+    it("creates, updates and lists comments through the repository", async () => {
+      mockCommentRepo.create.mockResolvedValue(comment);
+      mockCommentRepo.update.mockResolvedValue(comment);
+      mockCommentRepo.list.mockResolvedValue([comment]);
 
-      const result = await service.createIssueComment({
-        issueNumber: 1,
-        body: "Test comment",
-      });
+      expect(await service.createIssueComment({ issueNumber: 1, body: "Test comment" })).toEqual(
+        comment
+      );
+      expect(mockCommentRepo.create).toHaveBeenCalledWith(1, "Test comment");
 
-      expect(result).toEqual({
-        id: 1,
-        body: "Test comment",
-        user: "user1",
-        createdAt: "2024-01-01T00:00:00Z",
-        updatedAt: "2024-01-01T00:00:00Z",
-      });
+      expect(await service.updateIssueComment({ commentId: 1, body: "Test comment" })).toEqual(
+        comment
+      );
+      expect(mockCommentRepo.update).toHaveBeenCalledWith(1, "Test comment");
+
+      expect(await service.listIssueComments({ issueNumber: 1 })).toEqual([comment]);
+      expect(mockCommentRepo.list).toHaveBeenLastCalledWith(1, 30);
+      await service.listIssueComments({ issueNumber: 1, limit: 10 });
+      expect(mockCommentRepo.list).toHaveBeenLastCalledWith(1, 10);
     });
-  });
 
-  describe("listIssueComments", () => {
-    it("should return array of IssueComment", async () => {
-      const mockComments = [
-        {
-          id: 1,
-          body: "Comment 1",
-          user: { login: "user1" },
-          created_at: "2024-01-01T00:00:00Z",
-          updated_at: "2024-01-01T00:00:00Z",
-        },
-        {
-          id: 2,
-          body: "Comment 2",
-          user: { login: "user2" },
-          created_at: "2024-01-02T00:00:00Z",
-          updated_at: "2024-01-02T00:00:00Z",
-        },
-      ];
+    it("confirms comment deletion", async () => {
+      mockCommentRepo.delete.mockResolvedValue();
 
-      const octokit = mockFactory.getOctokit() as any;
-      octokit.rest.issues.listComments.mockResolvedValue({ data: mockComments });
-
-      const result = await service.listIssueComments({
-        issueNumber: 1,
-        limit: 10,
+      expect(await service.deleteIssueComment({ commentId: 4 })).toEqual({
+        success: true,
+        message: "Comment 4 deleted successfully",
       });
-
-      expect(result).toHaveLength(2);
-      expect(result[0].user).toBe("user1");
-      expect(result[1].user).toBe("user2");
+      expect(mockCommentRepo.delete).toHaveBeenCalledWith(4);
     });
   });
 
   describe("Draft Issues", () => {
-    it("should create a draft issue", async () => {
-      const mockResponse = {
-        addProjectV2DraftIssue: {
-          projectV2Item: {
-            id: "item-1",
-            content: {
-              id: "draft-1",
-              title: "Draft Issue",
-              body: "Draft body",
-            },
-          },
-        },
-      };
+    const created = { itemId: "PVTI_1", draftIssueId: "DI_1", title: "Draft Issue", body: "b" };
+    const updated = { draftIssueId: "DI_1", title: "Draft Issue", body: "b" };
 
-      mockFactory.graphql.mockResolvedValue(mockResponse as any);
+    it("creates and updates a draft issue through the repository", async () => {
+      mockDraftRepo.create.mockResolvedValue(created);
+      mockDraftRepo.update.mockResolvedValue(updated);
 
-      const result = await service.createDraftIssue({
-        projectId: "project-1",
-        title: "Draft Issue",
-        body: "Draft body",
-      });
+      const createData = { projectId: "project-1", title: "Draft Issue", body: "b" };
+      expect(await service.createDraftIssue(createData)).toEqual(created);
+      expect(mockDraftRepo.create).toHaveBeenCalledWith(createData);
 
-      expect(result).toEqual({
-        id: "draft-1",
-        title: "Draft Issue",
-        body: "Draft body",
-      });
+      const updateData = { draftIssueId: "DI_1", title: "Draft Issue" };
+      expect(await service.updateDraftIssue(updateData)).toEqual(updated);
+      expect(mockDraftRepo.update).toHaveBeenCalledWith(updateData);
     });
 
-    it("should update a draft issue", async () => {
-      const mockResponse = {
-        updateProjectV2DraftIssue: {
-          draftIssue: {
-            id: "draft-1",
-            title: "Updated Draft",
-            body: "Updated body",
-          },
-        },
-      };
+    it("deletes a draft through its project item id", async () => {
+      mockDraftRepo.delete.mockResolvedValue();
 
-      mockFactory.graphql.mockResolvedValue(mockResponse as any);
-
-      const result = await service.updateDraftIssue({
-        draftIssueId: "draft-1",
-        title: "Updated Draft",
-        body: "Updated body",
-      });
-
-      expect(result).toEqual({
-        id: "draft-1",
-        title: "Updated Draft",
-        body: "Updated body",
-      });
-    });
-
-    it("should delete a draft issue", async () => {
-      mockFactory.graphql.mockResolvedValue({} as any);
-
-      const result = await service.deleteDraftIssue({
-        draftIssueId: "draft-1",
-      });
-
-      expect(result).toEqual({
-        success: true,
-        message: "Draft issue draft-1 deleted successfully",
-      });
+      const result = await service.deleteDraftIssue({ projectId: "project-1", itemId: "PVTI_1" });
+      expect(result.success).toBe(true);
+      expect(mockDraftRepo.delete).toHaveBeenCalledWith("project-1", "PVTI_1");
     });
   });
 });

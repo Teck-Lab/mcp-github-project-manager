@@ -1,36 +1,8 @@
-import { ResourceNotFoundError } from "../../domain/errors";
+import { GitHubApiError, RateLimitError, ResourceNotFoundError } from "../../domain/errors";
 import { MCPErrorCode } from "../../domain/mcp-types";
 import { ResourceType } from "../../domain/resource-types";
 import { isGitHubErrorWithCode } from "../../domain/type-guards";
 import type { GitHubError } from "./types";
-
-export class GitHubApiError extends Error {
-  constructor(
-    public readonly message: string,
-    public readonly status?: number,
-    public readonly code?: string,
-    public readonly mcpErrorCode: MCPErrorCode = MCPErrorCode.INTERNAL_ERROR,
-    public readonly details?: Record<string, any>
-  ) {
-    super(message);
-    this.name = "GitHubApiError";
-  }
-}
-
-export class GitHubRateLimitError extends GitHubApiError {
-  constructor(
-    message: string,
-    public readonly resetDate: Date,
-    details?: Record<string, any>
-  ) {
-    super(message, 429, "RATE_LIMIT_EXCEEDED", MCPErrorCode.RATE_LIMITED, {
-      resetAt: resetDate.toISOString(),
-      resetAtFormatted: resetDate.toLocaleString(),
-      ...details,
-    });
-    this.name = "GitHubRateLimitError";
-  }
-}
 
 interface RetryDelay {
   jitter: number;
@@ -79,12 +51,122 @@ export class GitHubErrorHandler {
   }
 
   /**
+   * Classify a GraphQL response error (Octokit `GraphqlResponseError`): it has no
+   * HTTP status, only an `errors` array whose entries carry a `type`.
+   * Returns undefined when the error is not of that shape.
+   */
+  private handleGraphqlError(error: unknown, context?: string): GitHubApiError | undefined {
+    if (!(error instanceof Error)) return undefined;
+    if ("status" in error && typeof error.status === "number") return undefined;
+    if (!("errors" in error) || !Array.isArray(error.errors) || error.errors.length === 0) {
+      return undefined;
+    }
+    const raw: unknown[] = error.errors;
+    // GraphQL errors carry their class in `type` (NOT_FOUND, FORBIDDEN, ...) or,
+    // for schema validation failures, in `extensions.code` (undefinedField, ...).
+    type Entry = {
+      type?: string;
+      message?: string;
+      path?: unknown[];
+      extensions?: { code?: unknown };
+    };
+    const entries = raw.filter((e): e is Entry => typeof e === "object" && e !== null);
+    const codeOf = (e: Entry): string | undefined =>
+      typeof e.type === "string"
+        ? e.type
+        : typeof e.extensions?.code === "string"
+          ? e.extensions.code
+          : undefined;
+    if (entries.length === 0 || !entries.some((e) => codeOf(e) !== undefined)) {
+      return undefined;
+    }
+
+    const contextMessage = context ? ` while ${context}` : "";
+    const types = new Set(entries.map(codeOf).filter((t): t is string => !!t));
+    const cap = 10;
+    const details = {
+      graphqlErrors: entries.slice(0, cap).map((e) => ({
+        type: codeOf(e),
+        message: e.message,
+        path: e.path,
+      })),
+      totalErrors: entries.length,
+    };
+
+    if (types.has("INSUFFICIENT_SCOPES")) {
+      const scopes = new Set<string>();
+      for (const e of entries) {
+        if (e.type !== "INSUFFICIENT_SCOPES" || !e.message) continue;
+        for (const m of e.message.matchAll(/requires one of the following scopes: \[([^\]]*)\]/g)) {
+          for (const s of (m[1] ?? "").split(",")) {
+            const scope = s.trim().replace(/^'|'$/g, "");
+            if (scope) scopes.add(scope);
+          }
+        }
+      }
+      const required = scopes.size > 0 ? [...scopes].join(", ") : "read:project";
+      return new GitHubApiError(
+        `Permission denied${contextMessage}: the token lacks a required scope (one of: ${required}). Grant it with a classic PAT scope, \`gh auth refresh -s project\`, or the fine-grained "Projects" permission.`,
+        undefined,
+        "INSUFFICIENT_SCOPES",
+        MCPErrorCode.UNAUTHORIZED,
+        { ...details, requiredScopes: [...scopes] }
+      );
+    }
+    if (types.has("NOT_FOUND")) {
+      return new GitHubApiError(
+        `Resource not found${contextMessage}: ${entries.find((e) => e.type === "NOT_FOUND")?.message ?? error.message}`,
+        undefined,
+        "NOT_FOUND",
+        MCPErrorCode.RESOURCE_NOT_FOUND,
+        details
+      );
+    }
+    if (types.has("FORBIDDEN")) {
+      return new GitHubApiError(
+        `Permission denied${contextMessage}: ${entries.find((e) => e.type === "FORBIDDEN")?.message ?? error.message}`,
+        undefined,
+        "FORBIDDEN",
+        MCPErrorCode.UNAUTHORIZED,
+        details
+      );
+    }
+    if (types.has("RATE_LIMITED") || types.has("RATE_LIMIT")) {
+      return new RateLimitError(
+        `GitHub API rate limit exceeded${contextMessage}.`,
+        undefined,
+        details
+      );
+    }
+    const firstEntry = entries[0];
+    const first = firstEntry?.message ?? error.message;
+    const more = entries.length > 1 ? ` (+${entries.length - 1} more errors)` : "";
+    const firstCode = codeOf(firstEntry as Entry);
+    const firstPath =
+      Array.isArray(firstEntry?.path) && firstEntry.path.length > 0
+        ? ` at ${firstEntry.path.join(".")}`
+        : "";
+    return new GitHubApiError(
+      `GitHub GraphQL error${contextMessage}${firstCode ? ` [${firstCode}]` : ""}${firstPath}: ${first}${more}`,
+      undefined,
+      firstCode ?? "API_ERROR",
+      MCPErrorCode.INTERNAL_ERROR,
+      details
+    );
+  }
+
+  /**
    * Handle GitHub API errors by converting them to structured error types
    */
   handleError(error: unknown, context?: string): Error {
+    const graphql = this.handleGraphqlError(error, context);
+    if (graphql) return graphql;
     if (this.isGitHubError(error)) {
       const status = error.status || error.response?.status;
-      const message = error.message || error.response?.data?.message || "Unknown GitHub error";
+      const message =
+        error.message ||
+        this.responseDataField(error, "message", "string") ||
+        "Unknown GitHub error";
       const contextMessage = context ? ` while ${context}` : "";
 
       // Handle rate limit errors
@@ -94,7 +176,7 @@ export class GitHubErrorHandler {
           ? new Date(parseInt(resetTimestamp, 10) * 1000)
           : new Date(Date.now() + 60000); // Default to 1 minute from now
 
-        return new GitHubRateLimitError(
+        return new RateLimitError(
           `GitHub API rate limit exceeded${contextMessage}. Reset at ${resetDate.toLocaleTimeString()}`,
           resetDate
         );
@@ -139,7 +221,7 @@ export class GitHubErrorHandler {
 
       // Handle validation errors
       if (status === 422) {
-        const errors = error.response?.data?.errors || [];
+        const errors = this.responseDataField(error, "errors", "array") ?? [];
         const details = errors.length > 0 ? { validationErrors: errors } : undefined;
 
         return new GitHubApiError(
@@ -155,7 +237,7 @@ export class GitHubErrorHandler {
       return new GitHubApiError(
         `GitHub API error (${status})${contextMessage}: ${message}`,
         status,
-        error.response?.data?.error || "API_ERROR",
+        this.responseDataField(error, "error", "string") || "API_ERROR",
         this.mapStatusToMCPErrorCode(status)
       );
     }
@@ -211,12 +293,38 @@ export class GitHubErrorHandler {
   }
 
   /**
+   * Read a typed field from the untrusted `response.data` payload of a GitHub error.
+   * Returns undefined when the payload is absent or the field has a different type.
+   */
+  private responseDataField(
+    error: GitHubError,
+    field: "message" | "error",
+    kind: "string"
+  ): string | undefined;
+  private responseDataField(
+    error: GitHubError,
+    field: "errors",
+    kind: "array"
+  ): unknown[] | undefined;
+  private responseDataField(
+    error: GitHubError,
+    field: string,
+    kind: "string" | "array"
+  ): string | unknown[] | undefined {
+    const data = error.response?.data;
+    if (typeof data !== "object" || data === null) return undefined;
+    const value = (data as Record<string, unknown>)[field];
+    if (kind === "string") return typeof value === "string" ? value : undefined;
+    return Array.isArray(value) ? value : undefined;
+  }
+
+  /**
    * Check if error is due to rate limiting
    */
   private isRateLimitError(error: GitHubError): boolean {
     return (
       error.response?.headers?.["x-ratelimit-remaining"] === "0" ||
-      error.response?.data?.message?.includes("rate limit") ||
+      this.responseDataField(error, "message", "string")?.includes("rate limit") ||
       error.message?.includes("rate limit")
     );
   }

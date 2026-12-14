@@ -7,7 +7,7 @@
  * Implements requirement AI-11: Sprint risk assessment.
  */
 
-import { generateObject } from "ai";
+import { Output } from "ai";
 import { z } from "zod";
 import type { DetectedDependency } from "../../analysis/DependencyGraph";
 import type { ConfidenceFactors, SectionConfidence } from "../../domain/ai-types";
@@ -24,10 +24,20 @@ import {
   type SprintRisk,
   type SprintRiskAssessment,
 } from "../../domain/sprint-planning-types";
+import { countOf } from "../../domain/text";
+import { logger } from "../../infrastructure/logger";
 import { InputSanitizer } from "../utils/InputSanitizer";
 import { AIServiceFactory } from "./AIServiceFactory";
 import { calculateWeightedScore, getConfidenceTier } from "./ConfidenceScorer";
-import { formatRiskPrompt, SPRINT_RISK_SYSTEM_PROMPT } from "./prompts/SprintPlanningPrompts";
+import {
+  type AIResponseMeta,
+  markDegraded,
+  trackedGenerateText,
+  withAIMeta,
+  withGrounding,
+} from "./context/response-meta";
+import { defaultPromptRegistry } from "./prompts";
+import { riskPromptVariables, SPRINT_PROMPT_IDS } from "./prompts/SprintPlanningPrompts";
 
 // ============================================================================
 // Zod Schemas for AI Response Validation
@@ -72,13 +82,18 @@ const SprintRiskAssessmentSchema = z.object({
 export interface RiskAssessmentParams {
   /** Items planned for the sprint */
   sprintItems: BacklogItem[];
-  /** Sprint capacity information */
-  sprintCapacity: SprintCapacity;
+  /** Sprint capacity information; when absent, capacity-based risks are not evaluated */
+  sprintCapacity?: SprintCapacity;
   /** Known dependencies between items */
   dependencies?: DetectedDependency[];
   /** Optional historical data for context */
   historicalData?: SprintMetrics[];
+  /** Real project context (see AIContextLoader) put in front of the prompt. */
+  grounding?: string;
 }
+
+/** A risk assessment with the response metadata (`meta.degraded` is true for the algorithmic fallback). */
+export type GroundedSprintRiskAssessment = SprintRiskAssessment & { meta: AIResponseMeta };
 
 // ============================================================================
 // SprintRiskAssessor Implementation
@@ -100,29 +115,35 @@ export class SprintRiskAssessor {
    * @param params - Risk assessment parameters
    * @returns Risk assessment with mitigations
    */
-  async assessRisks(params: RiskAssessmentParams): Promise<SprintRiskAssessment> {
+  async assessRisks(params: RiskAssessmentParams): Promise<GroundedSprintRiskAssessment> {
+    const { value, meta } = await withAIMeta(() => this.runAssessment(params));
+    return { ...value, meta };
+  }
+
+  private async runAssessment(params: RiskAssessmentParams): Promise<SprintRiskAssessment> {
     const model = this.aiFactory.getModel("main") || this.aiFactory.getBestAvailableModel();
 
     if (!model) {
+      markDegraded("no AI model configured: algorithmic risk detection");
       return this.getFallbackAssessment(params);
     }
 
     try {
-      const result = await generateObject({
+      const result = await trackedGenerateText({
         model,
-        system: SPRINT_RISK_SYSTEM_PROMPT,
-        prompt: this.formatRiskPromptFromParams(params),
-        schema: SprintRiskAssessmentSchema,
+        instructions: defaultPromptRegistry.render(SPRINT_PROMPT_IDS.riskSystem),
+        prompt: withGrounding(this.formatRiskPromptFromParams(params), params.grounding),
+        output: Output.object({ schema: SprintRiskAssessmentSchema }),
         temperature: 0.3,
       });
 
       // Add confidence scoring
-      const confidence = this.calculateConfidence(params, result.object.riskScore, true);
+      const confidence = this.calculateConfidence(params, result.output.riskScore, true);
 
       return {
-        overallRisk: result.object.overallRisk,
-        riskScore: result.object.riskScore,
-        risks: result.object.risks.map((r) => ({
+        overallRisk: result.output.overallRisk,
+        riskScore: result.output.riskScore,
+        risks: result.output.risks.map((r) => ({
           id: r.id,
           category: r.category,
           title: r.title,
@@ -131,7 +152,7 @@ export class SprintRiskAssessor {
           impact: r.impact,
           relatedItems: r.relatedItems,
         })),
-        mitigations: result.object.mitigations.map((m) => ({
+        mitigations: result.output.mitigations.map((m) => ({
           riskId: m.riskId,
           strategy: m.strategy as MitigationStrategy,
           action: m.action,
@@ -141,7 +162,7 @@ export class SprintRiskAssessor {
         confidence,
       };
     } catch (error) {
-      console.error("AI risk assessment failed:", error);
+      logger.error("AI risk assessment failed:", error);
       return this.getFallbackAssessment(params);
     }
   }
@@ -156,17 +177,20 @@ export class SprintRiskAssessor {
       (i) => i.dependencies && i.dependencies.length > 0
     ).length;
 
-    return formatRiskPrompt({
-      sprintItems: params.sprintItems.map((item) => ({
-        id: item.id,
-        title: InputSanitizer.sanitizeText(item.title),
-        points: item.points,
-        dependencies: item.dependencies,
-      })),
-      totalPoints,
-      recommendedCapacity: params.sprintCapacity.recommendedLoad,
-      dependencyCount: itemsWithDeps,
-    });
+    return defaultPromptRegistry.render(
+      SPRINT_PROMPT_IDS.riskUser,
+      riskPromptVariables({
+        sprintItems: params.sprintItems.map((item) => ({
+          id: item.id,
+          title: InputSanitizer.sanitizeText(item.title),
+          points: item.points,
+          dependencies: item.dependencies,
+        })),
+        totalPoints,
+        recommendedCapacity: params.sprintCapacity?.recommendedLoad,
+        dependencyCount: itemsWithDeps,
+      })
+    );
   }
 
   /**
@@ -178,10 +202,13 @@ export class SprintRiskAssessor {
     let riskIdCounter = 1;
 
     const totalPoints = params.sprintItems.reduce((sum, item) => sum + (item.points || 3), 0);
-    const utilizationRatio = totalPoints / params.sprintCapacity.recommendedLoad;
+    // Without a capacity there is no utilization to judge: skip the capacity
+    // checks instead of inventing a number.
+    const recommendedLoad = params.sprintCapacity?.recommendedLoad;
+    const utilizationRatio = recommendedLoad ? totalPoints / recommendedLoad : undefined;
 
     // 1. Check for capacity overcommitment
-    if (utilizationRatio > 1.0) {
+    if (recommendedLoad && utilizationRatio !== undefined && utilizationRatio > 1.0) {
       const riskId = `risk-${riskIdCounter++}`;
       risks.push({
         id: riskId,
@@ -189,7 +216,7 @@ export class SprintRiskAssessor {
         title: "Sprint overcommitment",
         description:
           `Sprint scope (${totalPoints} points) exceeds recommended capacity ` +
-          `(${params.sprintCapacity.recommendedLoad} points) by ` +
+          `(${recommendedLoad} points) by ` +
           `${Math.round((utilizationRatio - 1) * 100)}%`,
         probability: utilizationRatio > 1.3 ? "high" : "medium",
         impact: "high",
@@ -205,7 +232,7 @@ export class SprintRiskAssessor {
     }
 
     // 2. Check for low buffer
-    if (utilizationRatio > 0.9 && utilizationRatio <= 1.0) {
+    if (utilizationRatio !== undefined && utilizationRatio > 0.9 && utilizationRatio <= 1.0) {
       const riskId = `risk-${riskIdCounter++}`;
       risks.push({
         id: riskId,
@@ -236,7 +263,7 @@ export class SprintRiskAssessor {
         category: "technical",
         title: "High-complexity items present",
         description:
-          `Sprint includes ${complexItems.length} high-complexity item(s) ` +
+          `Sprint includes ${countOf(complexItems.length, "high-complexity item")} ` +
           `(8+ points) which may have estimation uncertainty`,
         probability: "medium",
         impact: "medium",
@@ -368,10 +395,12 @@ export class SprintRiskAssessor {
     const aiSelfAssessment = usedAI ? 0.75 : 0.5;
 
     // Pattern match based on capacity utilization clarity
-    const utilizationRatio =
-      params.sprintItems.reduce((sum, i) => sum + (i.points || 3), 0) /
-      params.sprintCapacity.recommendedLoad;
-    const patternMatch = utilizationRatio <= 1.0 ? 0.7 : 0.5;
+    const recommendedLoad = params.sprintCapacity?.recommendedLoad;
+    const utilizationRatio = recommendedLoad
+      ? params.sprintItems.reduce((sum, i) => sum + (i.points || 3), 0) / recommendedLoad
+      : undefined;
+    // Unknown capacity gives the least clarity.
+    const patternMatch = utilizationRatio === undefined ? 0.4 : utilizationRatio <= 1.0 ? 0.7 : 0.5;
 
     const factors: ConfidenceFactors = {
       inputCompleteness,

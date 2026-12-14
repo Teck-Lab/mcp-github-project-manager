@@ -1,17 +1,10 @@
 import type { Octokit } from "@octokit/rest";
 
-export interface GitHubConfig {
-  owner: string;
-  repo: string;
-  token: string;
-  projectId?: string; // Adding the missing projectId property
-}
-
 export interface GitHubError extends Error {
   status?: number;
   response?: {
     status: number;
-    data: any;
+    data: unknown;
     headers?: Record<string, string>;
     url?: string; // Added the missing url property
   };
@@ -20,7 +13,7 @@ export interface GitHubError extends Error {
 
 export interface GitHubErrorResponse {
   status: number;
-  data: any;
+  data: unknown;
   headers?: Record<string, string>;
   url?: string; // Adding the missing url property
 }
@@ -68,10 +61,10 @@ export interface GitHubIssue {
   reactions: {
     url: string;
     total_count: number;
-    [key: string]: any;
+    [key: string]: unknown;
   };
   timeline_url: string;
-  performed_via_github_app: any | null;
+  performed_via_github_app: unknown | null;
   draft?: boolean;
 }
 
@@ -81,7 +74,7 @@ export interface RequestError extends GitHubError {
   headers: Record<string, string>;
 }
 
-export interface RateLimitError extends GitHubError {
+export interface RateLimitRequestError extends GitHubError {
   status: 403;
   headers: {
     "x-ratelimit-limit": string;
@@ -113,7 +106,7 @@ export interface GraphQLErrorResponse {
   errors: GraphQLError[];
 }
 
-export interface GraphQLResponse<T = any> {
+export interface GraphQLResponse<T = unknown> {
   data?: T;
   errors?: GraphQLError[];
 }
@@ -194,7 +187,7 @@ export function isRequestError(error: unknown): error is RequestError {
   );
 }
 
-export function isRateLimitError(error: unknown): error is RateLimitError {
+export function isRateLimitError(error: unknown): error is RateLimitRequestError {
   return (
     isGitHubError(error) &&
     error.status === 403 &&

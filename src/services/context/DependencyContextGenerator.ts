@@ -1,8 +1,8 @@
-import { generateObject } from "ai";
+import { generateText, Output } from "ai";
 import { z } from "zod";
 import type { AITask, EnhancedTaskDependency, TaskDependency } from "../../domain/ai-types";
 import type { Dependency, DependencyContext } from "../../domain/task-context-schemas";
-import { type ILogger, Logger } from "../../infrastructure/logger";
+import { getLogger, type ILogger } from "../../infrastructure/logger";
 import { AIServiceFactory } from "../ai/AIServiceFactory";
 import { InputSanitizer } from "../utils/InputSanitizer";
 
@@ -48,7 +48,7 @@ export class DependencyContextGenerator {
 
   constructor(aiFactory?: AIServiceFactory, logger?: ILogger) {
     this.aiFactory = aiFactory ?? AIServiceFactory.getInstance();
-    this.logger = logger ?? Logger.getInstance();
+    this.logger = logger ?? getLogger("DependencyContextGenerator");
   }
 
   /**
@@ -71,16 +71,16 @@ export class DependencyContextGenerator {
 
       const prompt = this.buildDependencyPrompt(task, allTasks, dependencies);
 
-      const result = await generateObject({
+      const result = await generateText({
         model,
-        system: this.getSystemPrompt(),
+        instructions: this.getSystemPrompt(),
         prompt,
-        schema: DependencyContextGenerationSchema,
+        output: Output.object({ schema: DependencyContextGenerationSchema }),
         maxOutputTokens: 1500,
         temperature: 0.3,
       });
 
-      return result.object as DependencyContext;
+      return result.output as DependencyContext;
     } catch (error) {
       this.logger.error("Error generating dependency context", error);
       // Fallback to basic analysis

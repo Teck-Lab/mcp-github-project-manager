@@ -1,3 +1,4 @@
+import { collectConnection } from "../util/paginate";
 import { BaseGitHubRepository } from "./BaseRepository";
 import type {
   ParentIssueResult,
@@ -186,6 +187,78 @@ const GET_PARENT_ISSUE_QUERY = `
   }
 `;
 
+const ISSUE_TIMELINE_QUERY = `
+  query IssueTimeline($owner: String!, $repo: String!, $number: Int!, $after: String) {
+    repository(owner: $owner, name: $repo) {
+      issue(number: $number) {
+        timelineItems(first: 100, after: $after) {
+          nodes {
+            __typename
+            ... on LabeledEvent { id createdAt actor { login } label { name } }
+            ... on UnlabeledEvent { id createdAt actor { login } label { name } }
+            ... on AssignedEvent { id createdAt actor { login } assignee { ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Organization { login } } }
+            ... on UnassignedEvent { id createdAt actor { login } assignee { ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Organization { login } } }
+            ... on ClosedEvent { id createdAt actor { login } stateReason }
+            ... on ReopenedEvent { id createdAt actor { login } }
+            ... on MilestonedEvent { id createdAt actor { login } milestoneTitle }
+            ... on DemilestonedEvent { id createdAt actor { login } milestoneTitle }
+            ... on RenamedTitleEvent { id createdAt actor { login } previousTitle currentTitle }
+            ... on AddedToProjectV2Event { id createdAt actor { login } project { title } }
+            ... on RemovedFromProjectV2Event { id createdAt actor { login } project { title } }
+            ... on ProjectV2ItemStatusChangedEvent { id createdAt actor { login } previousStatus status project { title } }
+            ... on CrossReferencedEvent { id createdAt actor { login } source { __typename ... on Issue { number title url } ... on PullRequest { number title url } } }
+            ... on IssueComment { id createdAt author { login } url }
+            ... on SubIssueAddedEvent { id createdAt actor { login } subIssue { number title } }
+            ... on SubIssueRemovedEvent { id createdAt actor { login } subIssue { number title } }
+            ... on ParentIssueAddedEvent { id createdAt actor { login } parent { number title } }
+            ... on ParentIssueRemovedEvent { id createdAt actor { login } parent { number title } }
+          }
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+        }
+      }
+    }
+  }
+`;
+
+/**
+ * One raw timeline item. Only `__typename` is guaranteed; the other fields
+ * depend on the event kind (see {@link ISSUE_TIMELINE_QUERY}).
+ */
+export interface IssueTimelineNode {
+  __typename: string;
+  id?: string;
+  createdAt?: string;
+  actor?: { login: string } | null;
+  author?: { login: string } | null;
+  label?: { name: string } | null;
+  assignee?: { login?: string } | null;
+  stateReason?: string | null;
+  milestoneTitle?: string | null;
+  previousTitle?: string | null;
+  currentTitle?: string | null;
+  project?: { title: string } | null;
+  previousStatus?: string | null;
+  status?: string | null;
+  source?: { __typename: string; number?: number; title?: string; url?: string } | null;
+  url?: string | null;
+  subIssue?: { number: number; title: string } | null;
+  parent?: { number: number; title: string } | null;
+}
+
+interface IssueTimelineResponse {
+  repository: {
+    issue: {
+      timelineItems: {
+        nodes: Array<IssueTimelineNode | null>;
+        pageInfo: { hasNextPage: boolean; endCursor: string | null };
+      };
+    } | null;
+  } | null;
+}
+
 // ============================================================================
 // Repository Implementation
 // ============================================================================
@@ -195,12 +268,8 @@ const GET_PARENT_ISSUE_QUERY = `
  *
  * Sub-issues allow creating parent-child hierarchies between issues.
  * GitHub enforces a maximum depth of 8 levels and 100 sub-issues per parent.
- *
- * Note: All operations require the 'sub_issues' GraphQL feature flag.
  */
 export class GitHubSubIssueRepository extends BaseGitHubRepository {
-  private static readonly SUB_ISSUES_FEATURE = ["sub_issues"];
-
   /**
    * Add an existing issue as a sub-issue of a parent issue.
    *
@@ -217,17 +286,13 @@ export class GitHubSubIssueRepository extends BaseGitHubRepository {
     subIssueId: string,
     replaceParent: boolean = false
   ): Promise<SubIssueResult> {
-    const response = await this.graphqlWithFeatures<AddSubIssueResponse>(
-      ADD_SUB_ISSUE_MUTATION,
-      {
-        input: {
-          issueId: parentIssueId,
-          subIssueId: subIssueId,
-          replaceParent,
-        },
+    const response = await this.graphql<AddSubIssueResponse>(ADD_SUB_ISSUE_MUTATION, {
+      input: {
+        issueId: parentIssueId,
+        subIssueId: subIssueId,
+        replaceParent,
       },
-      GitHubSubIssueRepository.SUB_ISSUES_FEATURE
-    );
+    });
 
     return {
       issue: {
@@ -257,15 +322,11 @@ export class GitHubSubIssueRepository extends BaseGitHubRepository {
     first: number = 50,
     after?: string
   ): Promise<SubIssueListResult> {
-    const response = await this.graphqlWithFeatures<ListSubIssuesResponse>(
-      LIST_SUB_ISSUES_QUERY,
-      {
-        issueId,
-        first: Math.min(first, 100),
-        after: after || null,
-      },
-      GitHubSubIssueRepository.SUB_ISSUES_FEATURE
-    );
+    const response = await this.graphql<ListSubIssuesResponse>(LIST_SUB_ISSUES_QUERY, {
+      issueId,
+      first: Math.min(first, 100),
+      after: after || null,
+    });
 
     if (!response.node) {
       throw new Error(`Issue with ID ${issueId} not found`);
@@ -302,13 +363,9 @@ export class GitHubSubIssueRepository extends BaseGitHubRepository {
    * @returns The parent issue if it exists, null otherwise
    */
   async getParentIssue(issueId: string): Promise<ParentIssueResult | null> {
-    const response = await this.graphqlWithFeatures<GetParentIssueResponse>(
-      GET_PARENT_ISSUE_QUERY,
-      {
-        issueId,
-      },
-      GitHubSubIssueRepository.SUB_ISSUES_FEATURE
-    );
+    const response = await this.graphql<GetParentIssueResponse>(GET_PARENT_ISSUE_QUERY, {
+      issueId,
+    });
 
     if (!response.node) {
       throw new Error(`Issue with ID ${issueId} not found`);
@@ -340,7 +397,7 @@ export class GitHubSubIssueRepository extends BaseGitHubRepository {
     subIssueId: string,
     afterId?: string
   ): Promise<SubIssueResult> {
-    const response = await this.graphqlWithFeatures<ReprioritizeSubIssueResponse>(
+    const response = await this.graphql<ReprioritizeSubIssueResponse>(
       REPRIORITIZE_SUB_ISSUE_MUTATION,
       {
         input: {
@@ -348,8 +405,7 @@ export class GitHubSubIssueRepository extends BaseGitHubRepository {
           subIssueId: subIssueId,
           afterId: afterId || null,
         },
-      },
-      GitHubSubIssueRepository.SUB_ISSUES_FEATURE
+      }
     );
 
     return {
@@ -376,15 +432,52 @@ export class GitHubSubIssueRepository extends BaseGitHubRepository {
    * @param subIssueId - Node ID of the sub-issue to remove
    */
   async removeSubIssue(parentIssueId: string, subIssueId: string): Promise<void> {
-    await this.graphqlWithFeatures<RemoveSubIssueResponse>(
-      REMOVE_SUB_ISSUE_MUTATION,
-      {
-        input: {
-          issueId: parentIssueId,
-          subIssueId: subIssueId,
-        },
+    await this.graphql<RemoveSubIssueResponse>(REMOVE_SUB_ISSUE_MUTATION, {
+      input: {
+        issueId: parentIssueId,
+        subIssueId: subIssueId,
       },
-      GitHubSubIssueRepository.SUB_ISSUES_FEATURE
+    });
+  }
+
+  /**
+   * Resolve an issue number in the configured repository to its GraphQL node ID.
+   * Sub-issue mutations/queries take node IDs, while callers know issue numbers.
+   *
+   * @throws Error if the issue is not found
+   */
+  async getIssueNodeId(issueNumber: number): Promise<string> {
+    return this.resolveIssueNodeId(issueNumber);
+  }
+
+  /**
+   * Read the full timeline (labels, assignees, state, milestone, title,
+   * project, cross-reference, comment and parent/sub-issue events) of an issue.
+   *
+   * @throws Error if the issue is not found
+   */
+  async getIssueTimeline(issueNumber: number): Promise<IssueTimelineNode[]> {
+    let found = false;
+    const nodes = await collectConnection<IssueTimelineNode | null>(
+      async (after) => {
+        const response = await this.graphql<IssueTimelineResponse>(ISSUE_TIMELINE_QUERY, {
+          owner: this.owner,
+          repo: this.repo,
+          number: issueNumber,
+          after,
+        });
+        const issue = response.repository?.issue;
+        if (!issue) return null;
+        found = true;
+        return issue.timelineItems;
+      },
+      this.logger,
+      `Timeline of issue #${issueNumber}`
     );
+
+    if (!found) {
+      throw new Error(`Issue #${issueNumber} not found in ${this.owner}/${this.repo}`);
+    }
+    return nodes.filter((node): node is IssueTimelineNode => node !== null);
   }
 }

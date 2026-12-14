@@ -1,70 +1,31 @@
+import { LOG_FORMAT, LOG_LEVEL } from "../../env";
+import { getTraceContext } from "../observability/CorrelationContext";
+import { redactSecretPatterns, redactSecrets } from "./redaction";
+
 /**
  * Simple logger interface used across the application
  */
 export interface ILogger {
-  debug(message: string, ...args: any[]): void;
-  info(message: string, ...args: any[]): void;
-  warn(message: string, ...args: any[]): void;
-  error(message: string, ...args: any[]): void;
+  debug(message: string, ...args: unknown[]): void;
+  info(message: string, ...args: unknown[]): void;
+  warn(message: string, ...args: unknown[]): void;
+  error(message: string, ...args: unknown[]): void;
 }
 
-/**
- * Keys whose values must never reach a log sink.
- *
- * Matching is done on an alphanumeric-normalised key, so `GITHUB_TOKEN`,
- * `githubToken`, and `github-token` all match. Bare "key" is deliberately NOT a
- * match (it would redact `keywords`, `monkey`, ...); the specific compounds
- * below cover the real credential names.
- */
-const SECRET_KEY_FRAGMENTS = [
-  "token",
-  "secret",
-  "password",
-  "passwd",
-  "credential",
-  "authorization",
-  "apikey",
-  "privatekey",
-  "accesskey",
-  "clientsecret",
-];
+export type LogLevelName = "debug" | "info" | "warn" | "error";
+export type LogFormat = "text" | "json";
 
-const REDACTED = "[REDACTED]";
+export { redactSecretPatterns, redactSecrets };
 
-function isSecretKey(key: string): boolean {
-  const normalized = key.replace(/[^a-z0-9]/gi, "").toLowerCase();
-  return SECRET_KEY_FRAGMENTS.some((fragment) => normalized.includes(fragment));
+const LEVEL_ORDER: Record<LogLevelName, number> = { debug: 0, info: 1, warn: 2, error: 3 };
+
+function parseLevel(value: string): LogLevelName {
+  const normalized = value.trim().toLowerCase();
+  return normalized in LEVEL_ORDER ? (normalized as LogLevelName) : "info";
 }
 
-/**
- * Deep-copy `value`, replacing any secret-looking property with `[REDACTED]`.
- *
- * The logger stringifies arbitrary caller-supplied arguments, so a single
- * `logger.debug('config', cfg)` would otherwise print a live GitHub PAT or an AI
- * provider key. Cycles are tracked so a self-referential object cannot hang the
- * server, and Errors are flattened (their own fields are non-enumerable).
- */
-export function redactSecrets(value: unknown, seen: WeakSet<object> = new WeakSet()): unknown {
-  if (value === null || typeof value !== "object") {
-    return value;
-  }
-  if (seen.has(value as object)) {
-    return "[Circular]";
-  }
-  seen.add(value as object);
-
-  if (Array.isArray(value)) {
-    return value.map((entry) => redactSecrets(entry, seen));
-  }
-  if (value instanceof Error) {
-    return { name: value.name, message: value.message, stack: value.stack };
-  }
-
-  const result: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    result[key] = isSecretKey(key) ? REDACTED : redactSecrets(entry, seen);
-  }
-  return result;
+function parseFormat(value: string): LogFormat {
+  return value.trim().toLowerCase() === "json" ? "json" : "text";
 }
 
 /** Serialise logger varargs with secrets stripped. */
@@ -72,47 +33,95 @@ function formatArgs(args: unknown[]): string {
   return JSON.stringify(redactSecrets(args), null, 2);
 }
 
+/** One structured log line (LOG_FORMAT=json). */
+export interface LogEntry {
+  timestamp: string;
+  level: LogLevelName;
+  /** Correlation ID of the active trace, or 'no-trace'. */
+  correlationId: string;
+  /** Operation name of the active trace. */
+  operation?: string;
+  message: string;
+  data?: unknown;
+  /** Milliseconds since the active trace started. */
+  durationMs?: number;
+}
+
+export interface ConsoleLoggerOptions {
+  /** Minimum level emitted. Defaults to LOG_LEVEL. */
+  level?: LogLevelName;
+  /** Output format. Defaults to LOG_FORMAT. */
+  format?: LogFormat;
+}
+
 /**
- * Default logger implementation that logs to console
- * All logs go to stderr to avoid interfering with MCP protocol on stdout
+ * Default logger implementation.
+ * All logs go to stderr to avoid interfering with MCP protocol on stdout.
+ * Honors LOG_LEVEL and LOG_FORMAT (`json` => one JSON object per line carrying
+ * the active trace's correlationId).
  */
 export class ConsoleLogger implements ILogger {
   private readonly prefix: string;
+  private readonly threshold: number;
+  private readonly format: LogFormat;
 
-  constructor(prefix: string = "") {
+  constructor(prefix: string = "", options: ConsoleLoggerOptions = {}) {
     this.prefix = prefix ? `[${prefix}] ` : "";
+    this.threshold = LEVEL_ORDER[options.level ?? parseLevel(LOG_LEVEL)];
+    this.format = options.format ?? parseFormat(LOG_FORMAT);
   }
 
-  debug(message: string, ...args: any[]): void {
+  debug(message: string, ...args: unknown[]): void {
+    this.write("debug", message, args);
+  }
+
+  info(message: string, ...args: unknown[]): void {
+    this.write("info", message, args);
+  }
+
+  warn(message: string, ...args: unknown[]): void {
+    this.write("warn", message, args);
+  }
+
+  error(message: string, ...args: unknown[]): void {
+    this.write("error", message, args);
+  }
+
+  private write(level: LogLevelName, message: string, args: unknown[]): void {
+    if (LEVEL_ORDER[level] < this.threshold) {
+      return;
+    }
+    const text = redactSecretPatterns(`${this.prefix}${message}`);
+    if (this.format === "json") {
+      process.stderr.write(`${JSON.stringify(this.buildEntry(level, text, args))}\n`);
+      return;
+    }
     // Write to stderr to avoid interfering with MCP protocol
-    process.stderr.write(`${this.prefix}${message}\n`);
+    process.stderr.write(`${text}\n`);
     if (args.length > 0) {
       process.stderr.write(`${formatArgs(args)}\n`);
     }
   }
 
-  info(message: string, ...args: any[]): void {
-    // Write to stderr to avoid interfering with MCP protocol
-    process.stderr.write(`${this.prefix}${message}\n`);
-    if (args.length > 0) {
-      process.stderr.write(`${formatArgs(args)}\n`);
+  private buildEntry(level: LogLevelName, message: string, args: unknown[]): LogEntry {
+    const trace = getTraceContext();
+    const entry: LogEntry = {
+      timestamp: new Date().toISOString(),
+      level,
+      correlationId: trace?.correlationId ?? "no-trace",
+      message,
+    };
+    if (trace?.operation) {
+      entry.operation = trace.operation;
     }
-  }
-
-  warn(message: string, ...args: any[]): void {
-    // Write to stderr to avoid interfering with MCP protocol
-    process.stderr.write(`${this.prefix}${message}\n`);
-    if (args.length > 0) {
-      process.stderr.write(`${formatArgs(args)}\n`);
+    if (trace?.startTime) {
+      entry.durationMs = Date.now() - trace.startTime;
     }
-  }
-
-  error(message: string, ...args: any[]): void {
-    // Write to stderr to avoid interfering with MCP protocol
-    process.stderr.write(`${this.prefix}${message}\n`);
     if (args.length > 0) {
-      process.stderr.write(`${formatArgs(args)}\n`);
+      const redacted = redactSecrets(args) as unknown[];
+      entry.data = redacted.length === 1 ? redacted[0] : redacted;
     }
+    return entry;
   }
 }
 
@@ -120,10 +129,10 @@ export class ConsoleLogger implements ILogger {
  * No-op logger that doesn't do any logging
  */
 export class NoopLogger implements ILogger {
-  debug(_message: string, ..._args: any[]): void {}
-  info(_message: string, ..._args: any[]): void {}
-  warn(_message: string, ..._args: any[]): void {}
-  error(_message: string, ..._args: any[]): void {}
+  debug(_message: string, ..._args: unknown[]): void {}
+  info(_message: string, ..._args: unknown[]): void {}
+  warn(_message: string, ..._args: unknown[]): void {}
+  error(_message: string, ..._args: unknown[]): void {}
 }
 
 /**
@@ -161,19 +170,19 @@ export class Logger implements ILogger {
     return Logger.instance;
   }
 
-  debug(message: string, ...args: any[]): void {
+  debug(message: string, ...args: unknown[]): void {
     this.logger.debug(message, ...args);
   }
 
-  info(message: string, ...args: any[]): void {
+  info(message: string, ...args: unknown[]): void {
     this.logger.info(message, ...args);
   }
 
-  warn(message: string, ...args: any[]): void {
+  warn(message: string, ...args: unknown[]): void {
     this.logger.warn(message, ...args);
   }
 
-  error(message: string, ...args: any[]): void {
+  error(message: string, ...args: unknown[]): void {
     this.logger.error(message, ...args);
   }
 }

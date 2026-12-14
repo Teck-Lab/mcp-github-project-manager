@@ -1,29 +1,116 @@
+import { z } from "zod";
+import { isBudgetSpent } from "../../domain/agent-health";
 import type { Agent, AgentBudget, BudgetStatus } from "../../domain/agent-orchestration-types";
 import {
   DEFAULT_AGENT_BUDGET_TOKENS,
   MAX_AGENT_HIERARCHY_DEPTH,
 } from "../../domain/agent-orchestration-types";
-import type { AgentStore } from "../../infrastructure/agent/AgentStore";
+import { AgentStore } from "../../infrastructure/agent/AgentStore";
+import { type ILogger, Logger } from "../../infrastructure/logger";
 import { safeCall } from "../utils/safeCall";
+import { type UnpaidDebit, UnpaidDebitLedger, type UnpaidDebitStorage } from "./UnpaidDebitLedger";
+
+/** A metered debit that failed twice and is now parked in the ledger. */
+export interface BudgetDebitFailure {
+  agentId: string;
+  tokens: number;
+  error: string;
+}
+
+/** Result of debiting one tool call's metered tokens. */
+export type MeteredDebitOutcome =
+  | { ok: true; status: BudgetStatus }
+  | { ok: false; failure: BudgetDebitFailure };
+
+/** Result of trying to pay the unpaid debits a checkout depends on. */
+export interface DebitSettlement {
+  settledTokens: number;
+  /** Debits owed by this agent's budget that still cannot be written. */
+  outstanding: UnpaidDebit[];
+}
+
+/** The agent's budget is exhausted (hard stop): AI-spending work is refused. */
+export class BudgetExhaustedError extends Error {
+  constructor(
+    readonly agentId: string,
+    readonly status: BudgetStatus
+  ) {
+    super(
+      `Token budget exhausted for agent ${agentId} (${status.usedTokens}/${status.totalTokens} tokens used on ${status.agentId}'s budget).`
+    );
+    this.name = "BudgetExhaustedError";
+  }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Most unpaid debits kept on the registry branch; older ones are dropped (and were logged at the cap). */
+const MAX_DURABLE_DEBITS = 1000;
+
+const UnpaidDebitFileSchema = z.array(
+  z.object({
+    id: z.string().min(1),
+    agentId: z.string().min(1),
+    budgetOwnerId: z.string().optional(),
+    tokens: z.number(),
+    error: z.string(),
+    recordedAt: z.string(),
+    attempts: z.number(),
+  })
+);
+
+/** Unpaid debits as a file on the registry branch (`unpaid-debits.json`); none for a non-GitHub store. */
+function durableDebitsOf(agentStore: AgentStore): UnpaidDebitStorage | undefined {
+  if (!(agentStore instanceof AgentStore)) return undefined;
+  const file = agentStore.branchFile<UnpaidDebit[]>({
+    path: "unpaid-debits.json",
+    empty: () => [],
+    parse: (value) => UnpaidDebitFileSchema.parse(value),
+    message: "Update unpaid budget debits",
+  });
+  return { load: () => file.read(), update: (mutator) => file.update(mutator) };
+}
 
 /**
  * Per-agent token budget tracking and enforcement.
  *
  * Budget data lives on the Agent record in AgentStore. This service
  * provides a focused API for querying, updating, and enforcing budgets
- * without touching other agent fields.
+ * without touching other agent fields: every write goes through
+ * `AgentStore.updateAgent`, so counters are applied as deltas to the record as
+ * it is stored at the moment of the write and a concurrent heartbeat, claim or
+ * budget change to the same agent is never reverted.
  */
 export class AgentBudgetService {
   private readonly agentStore: AgentStore;
+  private readonly ledger: UnpaidDebitLedger;
+  private readonly durable: UnpaidDebitStorage | undefined;
+  private readonly logger: ILogger = Logger.getInstance();
 
-  constructor(agentStore: AgentStore) {
+  /**
+   * @param durable Where unpaid debits survive a restart and are shared by replicas.
+   *   Defaults to a file on the registry branch when `agentStore` is the GitHub-backed store.
+   */
+  constructor(
+    agentStore: AgentStore,
+    ledger: UnpaidDebitLedger = UnpaidDebitLedger.shared(),
+    durable: UnpaidDebitStorage | undefined = durableDebitsOf(agentStore)
+  ) {
     this.agentStore = agentStore;
+    this.ledger = ledger;
+    this.durable = durable;
   }
 
-  /** Return current budget status for an agent. Subagents return parent's budget. */
-  async getBudgetStatus(agentId: string): Promise<BudgetStatus> {
+  /**
+   * Return current budget status for an agent. Subagents return parent's budget.
+   * `known` is the agent's record when the caller has just read it: the status
+   * is computed from it instead of paying another registry read.
+   */
+  async getBudgetStatus(agentId: string, known?: Agent): Promise<BudgetStatus> {
     return safeCall(async () => {
-      const agent = await this.agentStore.getAgent(agentId);
+      const agent = known ?? (await this.agentStore.getAgent(agentId));
       if (!agent) {
         throw new Error(`Agent not found: ${agentId}`);
       }
@@ -31,34 +118,22 @@ export class AgentBudgetService {
       // Subagents delegate to parent's budget
       const budgetOwner = await this.resolveBudgetOwner(agent);
 
-      // Lazy reset on every read
-      await this.resetBudgetIfDue(budgetOwner.id);
-      // Re-read after potential reset
-      const freshOwner = await this.agentStore.getAgent(budgetOwner.id);
-      const budget = normalizeBudget(freshOwner?.budget ?? budgetOwner.budget ?? defaultBudget());
+      // Lazy reset on every read; the status reflects the post-reset record.
+      const current = isResetDue(normalizeBudget({ ...(budgetOwner.budget ?? defaultBudget()) }))
+        ? await this.agentStore.updateAgent(budgetOwner.id, (fresh) =>
+            applyBudgetReset(fresh, new Date())
+          )
+        : budgetOwner;
 
-      const remainingTokens = Math.max(0, budget.totalTokens - budget.usedTokens);
-      const usagePercent =
-        budget.totalTokens > 0 ? (budget.usedTokens / budget.totalTokens) * 100 : 0;
-
-      return {
-        agentId: budgetOwner.id,
-        agentName: budgetOwner.name,
-        totalTokens: budget.totalTokens,
-        meteredTokens: budget.meteredTokens,
-        reportedTokens: budget.reportedTokens,
-        usedTokens: budget.usedTokens,
-        remainingTokens,
-        usagePercent: Math.round(usagePercent * 100) / 100,
-        isWarning: usagePercent / 100 >= budget.warningFraction,
-        isExhausted: budget.hardStop && budget.usedTokens >= budget.totalTokens,
-        resetPeriod: budget.resetPeriod,
-        lastResetAt: budget.lastResetAt,
-      };
+      return statusOf(current);
     });
   }
 
-  /** Set or update an agent's budget. */
+  /**
+   * Set or update an agent's budget. A subagent has no budget of its own, so
+   * the write lands on its budget owner (the root) — the record every check
+   * and debit reads — and the returned status is the one that now applies.
+   */
   async setBudget(
     agentId: string,
     totalTokens: number,
@@ -72,18 +147,20 @@ export class AgentBudgetService {
         throw new Error(`Agent not found: ${agentId}`);
       }
 
-      const existing = normalizeBudget(agent.budget ?? defaultBudget());
-      const updated: AgentBudget = {
-        ...existing,
-        totalTokens,
-        warningFraction: warningFraction ?? existing.warningFraction,
-        resetPeriod: resetPeriod ?? existing.resetPeriod,
-        hardStop: hardStop ?? existing.hardStop,
-        usedTokens: existing.meteredTokens + existing.reportedTokens,
-      };
+      const budgetOwner = await this.resolveBudgetOwner(agent);
 
-      agent.budget = updated;
-      await this.agentStore.upsertAgent(agent);
+      await this.agentStore.updateAgent(budgetOwner.id, (fresh) => {
+        const existing = normalizeBudget({ ...(fresh.budget ?? defaultBudget()) });
+        const updated: AgentBudget = {
+          ...existing,
+          totalTokens,
+          warningFraction: warningFraction ?? existing.warningFraction,
+          resetPeriod: resetPeriod ?? existing.resetPeriod,
+          hardStop: hardStop ?? existing.hardStop,
+          usedTokens: existing.meteredTokens + existing.reportedTokens,
+        };
+        return { ...fresh, budget: updated, status: statusForBudget(fresh, updated) };
+      });
 
       return this.getBudgetStatus(agentId);
     });
@@ -94,28 +171,7 @@ export class AgentBudgetService {
    * Subagents debit from parent's budget. Returns updated status.
    */
   async recordMeteredUsage(agentId: string, tokensUsed: number): Promise<BudgetStatus> {
-    return safeCall(async () => {
-      const agent = await this.agentStore.getAgent(agentId);
-      if (!agent) {
-        throw new Error(`Agent not found: ${agentId}`);
-      }
-
-      // Subagents debit from parent's budget
-      const budgetOwner = await this.resolveBudgetOwner(agent);
-
-      const budget = normalizeBudget(budgetOwner.budget ?? defaultBudget());
-      budget.meteredTokens += tokensUsed;
-      budget.usedTokens = budget.meteredTokens + budget.reportedTokens;
-      budgetOwner.budget = budget;
-
-      // Flip status when budget is exhausted
-      if (budget.hardStop && budget.usedTokens >= budget.totalTokens) {
-        budgetOwner.status = "budget_exhausted";
-      }
-
-      await this.agentStore.upsertAgent(budgetOwner);
-      return this.getBudgetStatus(budgetOwner.id);
-    });
+    return this.debit(agentId, "meteredTokens", tokensUsed);
   }
 
   /**
@@ -123,43 +179,150 @@ export class AgentBudgetService {
    * Subagents debit from parent's budget. Returns updated status.
    */
   async recordReportedUsage(agentId: string, tokensUsed: number): Promise<BudgetStatus> {
-    return safeCall(async () => {
-      const agent = await this.agentStore.getAgent(agentId);
-      if (!agent) {
-        throw new Error(`Agent not found: ${agentId}`);
-      }
-
-      // Subagents debit from parent's budget
-      const budgetOwner = await this.resolveBudgetOwner(agent);
-
-      const budget = normalizeBudget(budgetOwner.budget ?? defaultBudget());
-      budget.reportedTokens += tokensUsed;
-      budget.usedTokens = budget.meteredTokens + budget.reportedTokens;
-      budgetOwner.budget = budget;
-
-      // Flip status when budget is exhausted
-      if (budget.hardStop && budget.usedTokens >= budget.totalTokens) {
-        budgetOwner.status = "budget_exhausted";
-      }
-
-      await this.agentStore.upsertAgent(budgetOwner);
-      return this.getBudgetStatus(budgetOwner.id);
-    });
+    return this.debit(agentId, "reportedTokens", tokensUsed);
   }
 
-  /** Check whether the agent can afford an estimated number of tokens. Subagents check parent. */
-  async canAfford(agentId: string, estimatedTokens: number): Promise<boolean> {
-    return safeCall(async () => {
-      const agent = await this.agentStore.getAgent(agentId);
-      if (!agent) {
-        throw new Error(`Agent not found: ${agentId}`);
+  /**
+   * Debit one tool call's metered tokens, never letting the debit vanish.
+   *
+   * A failed write is retried once. If it fails again the debit is parked in
+   * the {@link UnpaidDebitLedger}, to be settled before the agent's next
+   * checkout, and the failure is returned for the caller to surface. The tool
+   * call itself already ran, so this never throws.
+   */
+  async debitMeteredWithRetry(agentId: string, tokens: number): Promise<MeteredDebitOutcome> {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return { ok: true, status: await this.recordMeteredUsage(agentId, tokens) };
+      } catch (error) {
+        lastError = error;
       }
+    }
 
-      // Subagents check parent's budget
-      const budgetOwner = await this.resolveBudgetOwner(agent);
-      const status = await this.getBudgetStatus(budgetOwner.id);
-      return status.remainingTokens >= estimatedTokens;
+    const error = errorText(lastError);
+    const debit = this.ledger.record({
+      agentId,
+      budgetOwnerId: await this.tryResolveOwnerId(agentId),
+      tokens,
+      error,
     });
+    await this.persist(debit);
+    return { ok: false, failure: { agentId, tokens, error } };
+  }
+
+  /**
+   * Try to write the parked debits that `agentId`'s budget owes.
+   *
+   * A debit belongs to `agentId` when it was spent by that agent or by one of
+   * its subagents (which debit their root). A debit whose owner cannot be
+   * determined because the registry is unreadable is treated as belonging to
+   * the caller: the budget cannot be trusted until it is paid. A debit whose
+   * agent is no longer registered is owed to nobody and is dropped.
+   */
+  async settleUnpaidDebits(agentId: string): Promise<DebitSettlement> {
+    const outstanding: UnpaidDebit[] = [];
+    let settledTokens = 0;
+
+    await this.syncDurable();
+    for (const debit of this.ledger.pending()) {
+      let ownerId = debit.budgetOwnerId;
+      if (debit.agentId !== agentId && ownerId === undefined) {
+        try {
+          const spender = await this.agentStore.getAgent(debit.agentId);
+          if (!spender) {
+            await this.forget(debit.id);
+            continue;
+          }
+          ownerId = (await this.resolveBudgetOwner(spender)).id;
+        } catch (error) {
+          this.ledger.noteFailure(debit.id, errorText(error));
+          outstanding.push(debit);
+          continue;
+        }
+      }
+      if (debit.agentId !== agentId && ownerId !== agentId) continue;
+
+      try {
+        await this.recordMeteredUsage(debit.agentId, debit.tokens);
+        await this.forget(debit.id);
+        settledTokens += debit.tokens;
+      } catch (error) {
+        this.ledger.noteFailure(debit.id, errorText(error));
+        outstanding.push(debit);
+      }
+    }
+
+    return { settledTokens, outstanding };
+  }
+
+  /** Drop a paid (or never-owed) debit from the cache and, best-effort, from the durable copy. */
+  private async forget(id: string): Promise<void> {
+    this.ledger.remove(id);
+    if (!this.durable) return;
+    try {
+      await this.durable.update((current) => current.filter((debit) => debit.id !== id));
+    } catch (error) {
+      // Paid already; a surviving durable copy would be paid again after a restart, which
+      // over-counts. That is the safe direction for a budget, so it is logged, not thrown.
+      this.logger.warn(`Could not remove paid unpaid-debit ${id} from the registry branch`, error);
+    }
+  }
+
+  /** Best-effort write of a freshly parked debit to the durable copy. */
+  private async persist(debit: UnpaidDebit): Promise<void> {
+    if (!this.durable) return;
+    try {
+      await this.durable.update((current) =>
+        current.some((entry) => entry.id === debit.id)
+          ? current
+          : [...current, debit].slice(-MAX_DURABLE_DEBITS)
+      );
+      this.ledger.markDurable(debit.id);
+    } catch (error) {
+      this.logger.warn(
+        `Could not persist unpaid debit ${debit.id} (${debit.tokens} tokens, agent ${debit.agentId}) to the registry branch; it is held in memory only`,
+        error
+      );
+    }
+  }
+
+  /**
+   * Reconcile the in-process cache with the durable copy: adopt debits another
+   * process or an earlier run parked, drop ones another process already paid, and
+   * push up any this process could not write earlier. A durable store that cannot
+   * be reached leaves the cache as it is.
+   */
+  private async syncDurable(): Promise<void> {
+    if (!this.durable) return;
+    try {
+      const stored = await this.durable.load();
+      const storedIds = new Set(stored.map((debit) => debit.id));
+      for (const debit of stored) {
+        if (this.ledger.adopt(debit)) this.ledger.markDurable(debit.id);
+      }
+      const unsaved: UnpaidDebit[] = [];
+      for (const debit of this.ledger.pending()) {
+        if (storedIds.has(debit.id)) continue;
+        if (this.ledger.isDurable(debit.id)) this.ledger.remove(debit.id);
+        else unsaved.push(debit);
+      }
+      for (const debit of unsaved) await this.persist(debit);
+    } catch (error) {
+      this.logger.warn("Could not read unpaid debits from the registry branch", error);
+    }
+  }
+
+  /**
+   * Gate a spend: throws {@link BudgetExhaustedError} when the agent's budget
+   * (its root's, for subagents) is exhausted under a hard stop. Callers run it
+   * before tool calls that spend server-side AI tokens.
+   */
+  async assertCanSpend(agentId: string): Promise<void> {
+    const status = await this.getBudgetStatus(agentId);
+    if (status.isExhausted) {
+      throw new BudgetExhaustedError(agentId, status);
+    }
   }
 
   /** Reset the budget if the reset period has elapsed. Returns true if a reset occurred. */
@@ -170,37 +333,59 @@ export class AgentBudgetService {
         throw new Error(`Agent not found: ${agentId}`);
       }
 
-      const budget = normalizeBudget(agent.budget ?? defaultBudget());
-      if (!budget.resetPeriod || budget.resetPeriod === "never") {
+      if (!isResetDue(normalizeBudget({ ...(agent.budget ?? defaultBudget()) }))) {
         return false;
       }
 
-      const now = new Date();
-      const lastReset = budget.lastResetAt ? new Date(budget.lastResetAt) : new Date(0);
-      const elapsed = now.getTime() - lastReset.getTime();
-
-      const thresholdMs = resetPeriodToMs(budget.resetPeriod);
-      if (elapsed < thresholdMs) {
-        return false;
-      }
-
-      budget.meteredTokens = 0;
-      budget.reportedTokens = 0;
-      budget.usedTokens = 0;
-      budget.lastResetAt = now.toISOString();
-      agent.budget = budget;
-
-      // Restore agent status if it was budget-exhausted
-      if (agent.status === "budget_exhausted") {
-        agent.status = "idle";
-      }
-
-      await this.agentStore.upsertAgent(agent);
-      return true;
+      let reset = false;
+      await this.agentStore.updateAgent(agentId, (fresh) => {
+        const next = applyBudgetReset(fresh, new Date());
+        reset = next !== fresh;
+        return next;
+      });
+      return reset;
     });
   }
 
-  /** Resolve the agent whose budget should be used. Subagents delegate to parent. */
+  /** Add `tokens` to one counter of the budget owner's record and return the resulting status. */
+  private async debit(
+    agentId: string,
+    counter: "meteredTokens" | "reportedTokens",
+    tokens: number
+  ): Promise<BudgetStatus> {
+    return safeCall(async () => {
+      const agent = await this.agentStore.getAgent(agentId);
+      if (!agent) {
+        throw new Error(`Agent not found: ${agentId}`);
+      }
+
+      // Subagents debit from parent's budget
+      const budgetOwner = await this.resolveBudgetOwner(agent);
+
+      const updated = await this.agentStore.updateAgent(budgetOwner.id, (fresh) => {
+        // A period that elapsed since the snapshot is reset first, so the
+        // debit lands in the new period instead of being wiped by a later reset.
+        const current = applyBudgetReset(fresh, new Date());
+        const budget = normalizeBudget({ ...(current.budget ?? defaultBudget()) });
+        budget[counter] += tokens;
+        budget.usedTokens = budget.meteredTokens + budget.reportedTokens;
+
+        return { ...current, budget, status: statusForBudget(current, budget) };
+      });
+      return statusOf(updated);
+    });
+  }
+
+  /** Best-effort owner id for the ledger; `undefined` when the registry cannot say. */
+  private async tryResolveOwnerId(agentId: string): Promise<string | undefined> {
+    try {
+      const agent = await this.agentStore.getAgent(agentId);
+      return agent ? (await this.resolveBudgetOwner(agent)).id : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * Walk to the root of the agent hierarchy — the agent that actually owns the
    * budget.
@@ -246,9 +431,80 @@ function defaultBudget(): AgentBudget {
   };
 }
 
+/** The budget status of `owner`'s record. */
+function statusOf(owner: Agent): BudgetStatus {
+  const budget = normalizeBudget({ ...(owner.budget ?? defaultBudget()) });
+  const remainingTokens = Math.max(0, budget.totalTokens - budget.usedTokens);
+  const usagePercent = budget.totalTokens > 0 ? (budget.usedTokens / budget.totalTokens) * 100 : 0;
+
+  return {
+    agentId: owner.id,
+    agentName: owner.name,
+    totalTokens: budget.totalTokens,
+    meteredTokens: budget.meteredTokens,
+    reportedTokens: budget.reportedTokens,
+    usedTokens: budget.usedTokens,
+    remainingTokens,
+    usagePercent: Math.round(usagePercent * 100) / 100,
+    isWarning: usagePercent / 100 >= budget.warningFraction,
+    isExhausted: isBudgetSpent(budget),
+    resetPeriod: budget.resetPeriod,
+    lastResetAt: budget.lastResetAt,
+  };
+}
+
+/** Is the budget's reset period over? `never`/unset periods never are. */
+function isResetDue(budget: AgentBudget, now: Date = new Date()): boolean {
+  if (!budget.resetPeriod || budget.resetPeriod === "never") return false;
+  const lastReset = budget.lastResetAt ? new Date(budget.lastResetAt) : new Date(0);
+  return now.getTime() - lastReset.getTime() >= resetPeriodToMs(budget.resetPeriod);
+}
+
+/**
+ * The agent with its budget reset, when the reset period is over; the same
+ * object when it is not. Pure: derives everything from `agent`.
+ */
+function applyBudgetReset(agent: Agent, now: Date): Agent {
+  const budget = normalizeBudget({ ...(agent.budget ?? defaultBudget()) });
+  if (!isResetDue(budget, now)) return agent;
+
+  return {
+    ...agent,
+    budget: {
+      ...budget,
+      meteredTokens: 0,
+      reportedTokens: 0,
+      usedTokens: 0,
+      lastResetAt: now.toISOString(),
+    },
+    status: statusForBudget(agent, {
+      ...budget,
+      meteredTokens: 0,
+      reportedTokens: 0,
+      usedTokens: 0,
+    }),
+  };
+}
+
+/**
+ * The registry status that follows from `budget`: `budget_exhausted` exactly
+ * while a hard stop is reached, and when it is no longer reached (budget
+ * raised, hard stop off, period reset) the status the agent had before it
+ * ran out: `working` when it still holds a task, else `idle`. Every other
+ * status is left alone. Every write of an owner's budget derives its status
+ * here, so the stored status can never outlive the condition that set it.
+ */
+function statusForBudget(agent: Agent, budget: AgentBudget): Agent["status"] {
+  const exhausted = budget.hardStop === true && budget.usedTokens >= budget.totalTokens;
+  if (exhausted) return "budget_exhausted";
+  if (agent.status !== "budget_exhausted") return agent.status;
+  return agent.currentTaskId ? "working" : "idle";
+}
+
 /**
  * Coalesce fields that may be missing from legacy persisted data.
  * AgentStore does raw JSON.parse — Zod defaults never run on reads.
+ * Mutates and returns `raw`; callers pass a copy.
  */
 function normalizeBudget(raw: AgentBudget): AgentBudget {
   const hadSplitFields = raw.meteredTokens != null || raw.reportedTokens != null;

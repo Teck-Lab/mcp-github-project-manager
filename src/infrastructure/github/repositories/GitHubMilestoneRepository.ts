@@ -1,4 +1,5 @@
-import { ResourceStatus } from "../../../domain/resource-types";
+import type { components } from "@octokit/openapi-types";
+import type { RestEndpointMethodTypes } from "@octokit/rest";
 import type {
   CreateMilestone,
   Issue,
@@ -7,8 +8,17 @@ import type {
   MilestoneRepository,
 } from "../../../domain/types";
 import { parseResourceStatus, toStatusString } from "../../../domain/utils/StatusParser";
+import type { GitHubConfig } from "../GitHubConfig";
+import type { OctokitInstance } from "../types";
+import { collectConnection, MAX_CONNECTION_PAGES } from "../util/paginate";
 import { BaseGitHubRepository } from "./BaseRepository";
 import { GitHubIssueRepository } from "./GitHubIssueRepository";
+
+type RestMilestonePayload = components["schemas"]["milestone"];
+type CreateMilestoneParams = RestEndpointMethodTypes["issues"]["createMilestone"]["parameters"];
+type UpdateMilestoneParams = RestEndpointMethodTypes["issues"]["updateMilestone"]["parameters"];
+type DeleteMilestoneParams = RestEndpointMethodTypes["issues"]["deleteMilestone"]["parameters"];
+type ListMilestonesParams = RestEndpointMethodTypes["issues"]["listMilestones"]["parameters"];
 
 interface GitHubMilestone {
   id: string;
@@ -19,8 +29,8 @@ interface GitHubMilestone {
   state: "open" | "closed";
   createdAt: string;
   updatedAt: string;
-  closedAt: string | null;
-  progress: {
+  closedAt?: string | null;
+  progress?: {
     enabled: boolean;
     openIssues: number;
     closedIssues: number;
@@ -38,14 +48,25 @@ interface ListMilestonesResponse {
   repository: {
     milestones: {
       nodes: GitHubMilestone[];
+      pageInfo: { hasNextPage: boolean; endCursor: string | null };
     };
-  };
+  } | null;
+}
+
+interface ListMilestonesPageResponse {
+  repository: {
+    milestones: {
+      totalCount: number;
+      nodes: GitHubMilestone[];
+      pageInfo: { hasNextPage: boolean; endCursor: string | null };
+    };
+  } | null;
 }
 
 export class GitHubMilestoneRepository extends BaseGitHubRepository implements MilestoneRepository {
-  private readonly factory: any;
+  private readonly factory: { createIssueRepository: () => GitHubIssueRepository };
 
-  constructor(octokit: any, config: any) {
+  constructor(octokit: OctokitInstance, config: GitHubConfig) {
     super(octokit, config);
     // We need to add a factory field to the class in order to create other repositories
     this.factory = {
@@ -76,7 +97,7 @@ export class GitHubMilestoneRepository extends BaseGitHubRepository implements M
     };
   }
 
-  private mapRestMilestoneToMilestone(restMilestone: any): Milestone {
+  private mapRestMilestoneToMilestone(restMilestone: RestMilestonePayload): Milestone {
     return {
       id: restMilestone.node_id,
       number: restMilestone.number,
@@ -97,12 +118,15 @@ export class GitHubMilestoneRepository extends BaseGitHubRepository implements M
 
   async create(data: CreateMilestone): Promise<Milestone> {
     // Use REST API for milestone creation since GraphQL doesn't support it
-    const response = await this.rest((params) => this.octokit.rest.issues.createMilestone(params), {
-      title: data.title,
-      description: data.description,
-      due_on: data.dueDate,
-      state: "open",
-    });
+    const response = await this.rest(
+      (params: CreateMilestoneParams) => this.octokit.rest.issues.createMilestone(params),
+      {
+        title: data.title,
+        description: data.description,
+        due_on: data.dueDate,
+        state: "open",
+      }
+    );
 
     return this.mapRestMilestoneToMilestone(response);
   }
@@ -112,13 +136,19 @@ export class GitHubMilestoneRepository extends BaseGitHubRepository implements M
     // numeric string ("22") or a GraphQL node ID ("MI_kwDO...").
     const milestoneNumber = await this.resolveNumber(id);
 
-    const response = await this.rest((params) => this.octokit.rest.issues.updateMilestone(params), {
-      milestone_number: milestoneNumber,
-      title: data.title,
-      description: data.description,
-      due_on: data.dueDate,
-      state: toStatusString(data.status || ResourceStatus.ACTIVE, "githubMilestone"),
-    });
+    const response = await this.rest(
+      (params: UpdateMilestoneParams) => this.octokit.rest.issues.updateMilestone(params),
+      {
+        milestone_number: milestoneNumber,
+        title: data.title,
+        description: data.description,
+        due_on: data.dueDate,
+        // Only touch the state when the caller asked for one: editing a closed
+        // milestone's title must not re-open it.
+        state:
+          data.status === undefined ? undefined : toStatusString(data.status, "githubMilestone"),
+      }
+    );
 
     return this.mapRestMilestoneToMilestone(response);
   }
@@ -126,15 +156,16 @@ export class GitHubMilestoneRepository extends BaseGitHubRepository implements M
   async delete(id: MilestoneId): Promise<void> {
     const milestoneNumber = await this.resolveNumber(id);
 
-    await this.rest((params) => this.octokit.rest.issues.deleteMilestone(params), {
-      milestone_number: milestoneNumber,
-    });
+    await this.rest(
+      (params: DeleteMilestoneParams) => this.octokit.rest.issues.deleteMilestone(params),
+      { milestone_number: milestoneNumber }
+    );
   }
 
   /** Resolve any milestone ID format to its numeric milestone_number. */
   private async resolveNumber(id: MilestoneId): Promise<number> {
     const parsed = parseInt(id, 10);
-    if (!isNaN(parsed) && String(parsed) === id) return parsed;
+    if (!Number.isNaN(parsed) && String(parsed) === id) return parsed;
     // Node ID — look up the milestone to get its number
     const milestone = await this.findByNodeId(id);
     if (!milestone) throw new Error(`Milestone not found: ${id}`);
@@ -146,7 +177,7 @@ export class GitHubMilestoneRepository extends BaseGitHubRepository implements M
 
     // If id is a numeric string (e.g. "22"), query by milestone number.
     // If id is a node ID (e.g. "MI_kwDO..."), query by node ID.
-    if (!isNaN(milestoneNumber) && String(milestoneNumber) === id) {
+    if (!Number.isNaN(milestoneNumber) && String(milestoneNumber) === id) {
       return this.findByNumber(milestoneNumber);
     }
     return this.findByNodeId(id);
@@ -200,29 +231,22 @@ export class GitHubMilestoneRepository extends BaseGitHubRepository implements M
       }
     `;
 
-    type NodeResponse = {
-      node: {
-        id: string;
-        number: number;
-        title: string;
-        description: string;
-        dueOn: string;
-        state: string;
-        createdAt: string;
-        updatedAt: string;
-      } | null;
-    };
+    type NodeResponse = { node: GitHubMilestone | null };
     const response = await this.graphql<NodeResponse>(query, { id: nodeId });
     if (!response.node) return null;
 
-    return this.mapGitHubMilestoneToMilestone(response.node as any);
+    return this.mapGitHubMilestoneToMilestone(response.node);
   }
 
   async findAll(): Promise<Milestone[]> {
     const query = `
-      query($owner: String!, $repo: String!) {
+      query($owner: String!, $repo: String!, $after: String) {
         repository(owner: $owner, name: $repo) {
-          milestones(first: 100, orderBy: { field: CREATED_AT, direction: DESC }) {
+          milestones(first: 100, after: $after, orderBy: { field: CREATED_AT, direction: DESC }) {
+            pageInfo {
+              hasNextPage
+              endCursor
+            }
             nodes {
               id
               number
@@ -238,26 +262,127 @@ export class GitHubMilestoneRepository extends BaseGitHubRepository implements M
       }
     `;
 
-    const response = await this.graphql<ListMilestonesResponse>(query, {
+    const milestones = await collectConnection<GitHubMilestone>(
+      async (after) => {
+        const response = await this.graphql<ListMilestonesResponse>(query, {
+          owner: this.owner,
+          repo: this.repo,
+          after,
+        });
+        return response.repository?.milestones;
+      },
+      this.logger,
+      `Milestones of ${this.owner}/${this.repo}`
+    );
+
+    return milestones.map((milestone) => this.mapGitHubMilestoneToMilestone(milestone));
+  }
+
+  /**
+   * ONE page of milestones as a GraphQL connection page, filtered and ordered on
+   * GitHub: the building block of the cursor-paged `list` action. `after` is the
+   * `endCursor` of the previous page.
+   */
+  async findPage(options: {
+    state?: "open" | "closed" | "all";
+    sort?: "due_date" | "created_at" | "updated_at";
+    direction?: "asc" | "desc";
+    limit: number;
+    after?: string;
+  }): Promise<{
+    nodes: Milestone[];
+    pageInfo: { hasNextPage: boolean; endCursor: string | null };
+    totalCount: number;
+  }> {
+    const query = `
+      query($owner: String!, $repo: String!, $first: Int!, $after: String, $states: [MilestoneState!], $orderBy: MilestoneOrder) {
+        repository(owner: $owner, name: $repo) {
+          milestones(first: $first, after: $after, states: $states, orderBy: $orderBy) {
+            totalCount
+            pageInfo {
+              hasNextPage
+              endCursor
+            }
+            nodes {
+              id
+              number
+              title
+              description
+              dueOn
+              state
+              createdAt
+              updatedAt
+            }
+          }
+        }
+      }
+    `;
+
+    const state = options.state ?? "open";
+    const sortField = {
+      due_date: "DUE_DATE",
+      created_at: "CREATED_AT",
+      updated_at: "UPDATED_AT",
+    }[options.sort ?? "due_date"];
+    const response = await this.graphql<ListMilestonesPageResponse>(query, {
       owner: this.owner,
       repo: this.repo,
+      first: Math.min(Math.max(1, options.limit), 100),
+      after: options.after ?? null,
+      states: state === "all" ? null : [state.toUpperCase()],
+      orderBy: { field: sortField, direction: options.direction === "desc" ? "DESC" : "ASC" },
     });
 
-    return response.repository.milestones.nodes.map((milestone) =>
-      this.mapGitHubMilestoneToMilestone(milestone)
-    );
+    const connection = response.repository?.milestones;
+    if (!connection) {
+      return { nodes: [], pageInfo: { hasNextPage: false, endCursor: null }, totalCount: 0 };
+    }
+    return {
+      nodes: connection.nodes.map((milestone) => this.mapGitHubMilestoneToMilestone(milestone)),
+      pageInfo: connection.pageInfo,
+      totalCount: connection.totalCount,
+    };
   }
 
+  /** Milestones (any state) due on or before `before`. */
   async findByDueDate(before: Date): Promise<Milestone[]> {
-    const all = await this.findAll();
-    return all.filter((milestone) => {
-      if (!milestone.dueDate) return false;
-      return new Date(milestone.dueDate) <= before;
-    });
+    return this.listDueBefore(before, "all");
   }
 
+  /** Open milestones whose due date has passed; a closed milestone is not overdue. */
   async getOverdue(): Promise<Milestone[]> {
-    return this.findByDueDate(new Date());
+    return this.listDueBefore(new Date(), "open");
+  }
+
+  /**
+   * Page through REST milestones ordered by due date (ascending) and stop at
+   * the first one due after `before`. REST cannot filter by due date, so the
+   * ordering is what bounds the scan; milestones without a due date are
+   * skipped wherever the API sorts them.
+   */
+  private async listDueBefore(before: Date, state: "open" | "all"): Promise<Milestone[]> {
+    const result: Milestone[] = [];
+    const perPage = 100;
+
+    for (let page = 1; page <= MAX_CONNECTION_PAGES; page++) {
+      const milestones = await this.rest(
+        (params: ListMilestonesParams) => this.octokit.rest.issues.listMilestones(params),
+        { state, sort: "due_on", direction: "asc", per_page: perPage, page }
+      );
+
+      for (const milestone of milestones) {
+        if (!milestone.due_on) continue;
+        if (new Date(milestone.due_on) > before) return result;
+        result.push(this.mapRestMilestoneToMilestone(milestone));
+      }
+
+      if (milestones.length < perPage) return result;
+    }
+
+    this.logger.warn(
+      `Milestone due-date scan truncated after ${MAX_CONNECTION_PAGES} pages; more milestones exist`
+    );
+    return result;
   }
 
   async getIssues(id: MilestoneId): Promise<Issue[]> {

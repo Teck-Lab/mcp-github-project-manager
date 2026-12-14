@@ -125,10 +125,19 @@ result.events.forEach(event => {
 
 **Supported Events:**
 - `projects_v2`: Project creation, updates, deletion
-- `projects_v2_item`: Project item changes
+- `projects_v2_item`: Project item changes; an edit names the issue (`owner/repo#N`) and the field that moved (`metadata.field`, `from`, `to`)
 - `milestone`: Milestone lifecycle events
-- `issues`: Issue creation, updates, state changes
-- `pull_request`: Pull request events (treated as issues)
+- `issues`, `sub_issues`, `issue_dependencies`: `resourceId` and `subject` are the stable ref `owner/repo#N`; the numeric GitHub id is `metadata.githubId`
+- `pull_request`, `pull_request_review`: resource type `pull_request`, same `owner/repo#N` ref; a closed PR carries `metadata.merged`
+- `check_run`, `check_suite`: subject is the PR they gate (else the commit)
+
+Every other type (including GitHub's `ping`) is acknowledged with `200 {skipped: true}` and stores nothing.
+
+**Delivery rules (`POST /webhooks/github`):**
+- A delivery is remembered (deduplicated by `X-GitHub-Delivery`) only after its events are stored. A failing store answers `500`, so the same delivery id is processed when it is retried; event ids derive from the delivery id, so a redelivery never stores a second copy.
+- Malformed JSON is `400`, a bad signature `401`.
+- A signed delivery for a repository outside the configured repository plus `GITHUB_REPO_ALLOWLIST` is acknowledged (`200`, `skipped`, `repository_not_allowed`) and dropped: nothing is stored or streamed. Organization-level project events are matched on their owner login.
+- After a delivery is stored, merged / closed / reviewed pull requests and finished check runs refresh the live project snapshot and are announced as `pool.pr_merged`, `pool.pr_closed`, `pool.pr_reviewed`, `pool.checks_completed`. A task whose PR merged but whose claim is still held surfaces as the `pr_merged_unsettled` insight, naming the exact `approve_task` (or `submit_for_review`) call. Nothing settles a claim on its own: a reviewer's verdict does.
 
 ### Event Subscription Manager
 
@@ -153,9 +162,10 @@ subscriptionManager.unsubscribe(subscriptionId);
 ```
 
 **Transport Types:**
-- `sse`: Server-Sent Events for real-time browser updates
-- `webhook`: HTTP callbacks to external endpoints
+- `sse` (default): Server-Sent Events. Events are pushed to the connection the same `clientId` opened on `GET /events/stream`
 - `internal`: In-process event handling for cache invalidation
+
+There is no outbound webhook transport: a consumer that needs push delivery holds an SSE stream open, or polls `manage_events get_recent` with a cursor.
 
 ### Event Store
 
@@ -178,18 +188,20 @@ const missedEvents = await eventStore.getEventsFromTimestamp('2025-01-15T10:00:0
 ```
 
 **Features:**
-- **File-based storage**: Events stored in daily rotation files
+- **File-based storage**: Events are appended, one JSON document per line, to one rolling file per day (`events-<date>.jsonl`) by a single serialized writer, so concurrent stores never lose an event. Files from the earlier layout (`events-<date>-<n>.json`) stay readable.
 - **Memory buffer**: Fast access to recent events (configurable size)
 - **Query support**: Filter by resource type, event type, timestamp, etc.
 - **Retention policies**: Automatic cleanup of old events (default: 7 days)
 - **Event replay**: Retrieve missed events for disconnected clients
+
+**Single-writer deployment.** The event history (and the mutation audit log) are per-instance files, not GitHub state: they are the one place this server keeps data off GitHub on purpose, because events are a high-volume stream. Run one server process per event directory; two processes appending to the same day's file would interleave history, and a second instance sees only its own webhooks. Decision state (claims, budgets, the agent registry) lives on GitHub and is safe to share.
 
 ### Webhook Server
 
 HTTP server for receiving GitHub webhooks and serving SSE connections:
 
 ```typescript
-// Start webhook server
+// Start HTTP server
 await webhookServer.start(); // Listens on port 3001
 
 // Endpoints:
@@ -199,6 +211,13 @@ await webhookServer.start(); // Listens on port 3001
 // DELETE /events/subscribe/:id - Remove subscription
 // GET /events/replay/:timestamp - Replay events from timestamp
 ```
+
+All `/events/*` routes require `Authorization: Bearer $EVENTS_AUTH_TOKEN`; with no
+token configured they fail closed with HTTP 503 (`EVENTS_ALLOW_UNAUTHENTICATED=true`
+disables the check for trusted local development only). `/webhooks/github` is
+authenticated by its HMAC signature and `/health` is open. The listener binds
+`127.0.0.1` unless `HTTP_HOST` is set, and honors `X-Forwarded-For` only from
+`HTTP_TRUSTED_PROXIES`.
 
 ## Configuration
 
@@ -214,11 +233,11 @@ SYNC_RESOURCES=PROJECT,MILESTONE,ISSUE,SPRINT  # Resource types to sync
 
 # Event System Configuration
 WEBHOOK_SECRET=your-webhook-secret   # GitHub webhook secret for validation
-WEBHOOK_PORT=3001                   # Webhook server port
+HTTP_PORT=3001                   # HTTP server port
 SSE_ENABLED=true                    # Enable Server-Sent Events
 EVENT_RETENTION_DAYS=7              # Event storage retention period
 MAX_EVENTS_IN_MEMORY=1000          # Maximum events in memory buffer
-WEBHOOK_TIMEOUT_MS=5000             # Webhook request timeout
+HTTP_TIMEOUT_MS=5000             # HTTP socket timeout (all routes; streams lift it)
 ```
 
 ### CLI Options
@@ -404,7 +423,7 @@ WEBHOOK_SECRET=your-actual-secret mcp-github-project-manager
 
 **Events not being received:**
 ```bash
-# Check webhook server is running and accessible
+# Check HTTP server is running and accessible
 curl http://localhost:3001/health
 
 # Verify GitHub webhook configuration points to correct URL
@@ -427,7 +446,7 @@ MAX_EVENTS_IN_MEMORY=500 mcp-github-project-manager
 ls -la .mcp-cache/
 
 # View recent events
-curl http://localhost:3001/events/recent?limit=10
+curl -H "Authorization: Bearer $EVENTS_AUTH_TOKEN" http://localhost:3001/events/recent?limit=10
 
 # Check subscription status
 curl http://localhost:3001/health | jq '.subscriptions'

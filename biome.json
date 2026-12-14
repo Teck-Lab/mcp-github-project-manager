@@ -1,5 +1,5 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.5.7/schema.json",
+  "$schema": "https://biomejs.dev/schemas/2.6.10/schema.json",
   "vcs": {
     "enabled": true,
     "clientKind": "git",
@@ -12,6 +12,7 @@
       "!coverage",
       "!.gitnexus",
       "!.beads",
+      "!docs/api-reference/openapi.json",
       "!**/*.test.ts.new",
       "!**/*.test.ts.fixed",
       "!**/*.test.ts.bak"
@@ -33,12 +34,25 @@
       "trailingCommas": "es5"
     }
   },
+  "markdown": {
+    "formatter": {
+      "enabled": false
+    }
+  },
+  "yaml": {
+    "formatter": {
+      "enabled": false
+    }
+  },
   "linter": {
     "enabled": true,
     "rules": {
-      "recommended": true,
+      "preset": "recommended",
       "suspicious": {
-        "noExplicitAny": "warn"
+        "noExplicitAny": "error"
+      },
+      "style": {
+        "noNonNullAssertion": "error"
       },
       "complexity": {
         "useArrowFunction": "off"

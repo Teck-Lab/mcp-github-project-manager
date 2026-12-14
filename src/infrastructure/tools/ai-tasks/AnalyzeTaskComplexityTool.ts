@@ -2,10 +2,11 @@ import { z } from "zod";
 import { type TaskComplexity, TaskPriority, TaskStatus } from "../../../domain/ai-types.js";
 import type { MCPResponse } from "../../../domain/mcp-types.js";
 import { TaskGenerationService } from "../../../services/TaskGenerationService.js";
+import { logger, redactSecretPatterns } from "../../logger/index.js";
 import { ANNOTATION_PATTERNS } from "../annotations/tool-annotations.js";
 import { TaskComplexityOutputSchema } from "../schemas/ai-schemas.js";
 import { ToolResultFormatter } from "../ToolResultFormatter.js";
-import type { ToolDefinition, ToolSchema } from "../ToolValidator.js";
+import { type ToolDefinition, type ToolSchema, ToolValidator } from "../ToolValidator.js";
 
 // Schema for analyze_task_complexity tool
 const analyzeTaskComplexitySchema = z.object({
@@ -27,7 +28,12 @@ export type AnalyzeTaskComplexityArgs = z.infer<typeof analyzeTaskComplexitySche
 /**
  * Implementation function for analyze_task_complexity tool
  */
-async function executeAnalyzeTaskComplexity(args: AnalyzeTaskComplexityArgs): Promise<MCPResponse> {
+async function executeAnalyzeTaskComplexity(rawArgs: unknown): Promise<MCPResponse> {
+  const args = ToolValidator.validate(
+    "analyze_task_complexity",
+    rawArgs,
+    analyzeTaskComplexitySchema as unknown as ToolSchema<AnalyzeTaskComplexityArgs>
+  );
   const taskService = new TaskGenerationService();
 
   try {
@@ -89,18 +95,48 @@ async function executeAnalyzeTaskComplexity(args: AnalyzeTaskComplexityArgs): Pr
       },
     });
   } catch (error) {
-    process.stderr.write(`Error in analyze_task_complexity tool: ${error}\n`);
+    logger.error(`Error in analyze_task_complexity tool: ${error}`);
     return ToolResultFormatter.formatSuccess("analyze_task_complexity", {
-      error: `Failed to analyze task complexity: ${error instanceof Error ? error.message : "Unknown error"}`,
+      error: `Failed to analyze task complexity: ${redactSecretPatterns(error instanceof Error ? error.message : "Unknown error")}`,
       success: false,
     });
   }
 }
 
+/** Result of `TaskGenerationService.analyzeTaskComplexity`. */
+interface ComplexityAnalysis {
+  originalComplexity: TaskComplexity;
+  newComplexity: TaskComplexity;
+  estimatedHours: number;
+  analysis: string;
+  recommendations: string[];
+}
+
+interface EffortBreakdown {
+  analysis: number;
+  implementation: number;
+  testing: number;
+  documentation: number;
+  total: number;
+}
+
+interface TaskRisk {
+  type: string;
+  level: "low" | "medium" | "high";
+  description: string;
+  mitigation: string;
+}
+
+interface ConfidenceLevel {
+  level: "high" | "medium" | "low";
+  percentage: number;
+  factors: string[];
+}
+
 /**
  * Generate effort breakdown by activity type
  */
-function generateEffortBreakdown(totalHours: number, teamExperience: string) {
+function generateEffortBreakdown(totalHours: number, teamExperience: string): EffortBreakdown {
   // Adjust percentages based on team experience
   let analysisPercent = 0.15;
   let implementationPercent = 0.6;
@@ -136,13 +172,8 @@ function generateEffortBreakdown(totalHours: number, teamExperience: string) {
  */
 function assessTaskRisks(
   args: AnalyzeTaskComplexityArgs,
-  analysis: any
-): Array<{
-  type: string;
-  level: "low" | "medium" | "high";
-  description: string;
-  mitigation: string;
-}> {
+  analysis: ComplexityAnalysis
+): TaskRisk[] {
   const risks = [];
 
   // Complexity risk
@@ -203,8 +234,8 @@ function assessTaskRisks(
  */
 function generateTaskRecommendations(
   args: AnalyzeTaskComplexityArgs,
-  analysis: any,
-  risks: any[]
+  analysis: ComplexityAnalysis,
+  risks: TaskRisk[]
 ): string[] {
   const recommendations = [];
 
@@ -256,12 +287,8 @@ function generateTaskRecommendations(
  */
 function calculateConfidenceLevel(
   args: AnalyzeTaskComplexityArgs,
-  analysis: any
-): {
-  level: "high" | "medium" | "low";
-  percentage: number;
-  factors: string[];
-} {
+  analysis: ComplexityAnalysis
+): ConfidenceLevel {
   let confidence = 70; // Base confidence
   const factors = [];
 
@@ -313,11 +340,11 @@ function calculateConfidenceLevel(
  */
 function formatComplexityAnalysis(
   args: AnalyzeTaskComplexityArgs,
-  analysis: any,
-  breakdown: any,
-  risks: any[],
+  analysis: ComplexityAnalysis,
+  breakdown: EffortBreakdown,
+  risks: TaskRisk[],
   recommendations: string[],
-  confidence: any
+  confidence: ConfidenceLevel
 ): string {
   const sections = [
     "# Task Complexity Analysis",

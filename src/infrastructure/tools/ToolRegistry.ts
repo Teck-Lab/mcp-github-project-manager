@@ -1,11 +1,10 @@
 import { INTERNAL_ERROR, METHOD_NOT_FOUND, ProtocolError } from "@modelcontextprotocol/server";
-import { z } from "zod";
+import { MCP_TOOL_GROUPS, MCP_TOOL_PRESET } from "../../env";
 
 /** v2 compatibility aliases (McpError -> ProtocolError, ErrorCode enum -> constants). */
 const McpError = ProtocolError;
 const ErrorCode = { InternalError: INTERNAL_ERROR, MethodNotFound: METHOD_NOT_FOUND } as const;
 
-import type { ZodTypeAny } from "zod";
 // Agent orchestration tools
 import {
   agentHeartbeatTool,
@@ -29,27 +28,13 @@ import {
   submitForReviewTool,
   submitWorkProductTool,
 } from "./agent-orchestration-tools";
-// Compound tool schemas
 import {
-  agentManageSchema,
-  agentWorkSchema,
-  aiAnalyzeSchema,
-  aiGenerateSchema,
-  aiPlanSchema,
-  discoverToolsSchema,
-  manageAutomationSchema,
-  manageEventsSchema,
-  manageIssuesSchema,
-  manageIterationsSchema,
-  manageLabelsSchema,
-  manageMilestonesSchema,
-  manageProjectSchema,
-  managePrsSchema,
-  manageSprintsSchema,
-  manageStatusUpdatesSchema,
-  systemSchema,
-} from "./compound/compound-schemas";
-
+  type CompoundToolDef,
+  compoundToolDefinitions,
+  type McpToolListing,
+  toMcpTool,
+} from "./compound/compound-tool-definitions";
+import { presetAllows, type ToolPreset } from "./compound/tool-presets";
 // Health check tool
 import { healthCheckTool } from "./health-tools";
 // Issue Intelligence tools (Phase 11: AI-17 to AI-20)
@@ -80,18 +65,11 @@ import {
   unlinkProjectFromRepositoryTool,
   unlinkProjectFromTeamTool,
 } from "./project-linking-tools";
-
 // Roadmap AI tools (Phase 10)
 import {
   generateRoadmapTool as generateAIRoadmapTool,
   generateRoadmapVisualizationTool,
 } from "./roadmap-ai-tools";
-// Branch protection compound tool schema (lives outside compound/ per convention)
-import { manageBranchesSchema } from "./schemas/branch-protection-schemas";
-// Releases compound tool schema (lives outside compound/ per convention)
-import { manageReleasesSchema } from "./schemas/release-schemas";
-// Workflows compound tool schema (lives outside compound/ per convention)
-import { manageWorkflowsSchema } from "./schemas/workflow-schemas";
 // Sprint AI tools (Phase 10)
 import {
   assessSprintRiskTool,
@@ -112,8 +90,6 @@ import {
   assignItemsToIterationTool,
   clearFieldValueTool,
   copyProjectFromTemplateTool,
-  // Automation service tools
-  createAutomationRuleTool,
   // Draft issue tools
   createDraftIssueTool,
   // Issue comment tools
@@ -134,14 +110,13 @@ import {
   // Status update tools
   createStatusUpdateTool,
   createTraceabilityMatrixTool,
-  deleteAutomationRuleTool,
   deleteDraftIssueTool,
   deleteIssueCommentTool,
   deleteMilestoneTool,
   deleteProjectTool,
   deleteProjectViewTool,
-  disableAutomationRuleTool,
-  enableAutomationRuleTool,
+  // Project automation workflow tools
+  deleteProjectWorkflowTool,
   enhancePRDTool,
   enrichIssuesBulkTool,
   enrichIssueTool,
@@ -149,7 +124,6 @@ import {
   generatePRDTool,
   // AI-powered automation tools
   generateRoadmapTool,
-  getAutomationRuleTool,
   getCurrentIterationTool,
   getCurrentSprintTool,
   getFieldValueTool,
@@ -164,11 +138,12 @@ import {
   getParentIssueTool,
   getProjectReadmeTool,
   getProjectTool,
+  // Project automation workflow tools
+  getProjectWorkflowTool,
   getPullRequestTool,
   getSprintMetricsTool,
   getStatusUpdateTool,
   getUpcomingMilestonesTool,
-  listAutomationRulesTool,
   listIssueCommentsTool,
   listIssuesTool,
   listLabelsTool,
@@ -179,6 +154,8 @@ import {
   listProjectsTool,
   // View tools
   listProjectViewsTool,
+  // Project automation workflow tools
+  listProjectWorkflowsTool,
   listPullRequestReviewsTool,
   listPullRequestsTool,
   listSprintsTool,
@@ -193,14 +170,12 @@ import {
   removeProjectItemTool,
   removeSubIssueTool,
   reprioritizeSubIssueTool,
-  scheduleTriagingTool,
   // Field values tools
   setFieldValueTool,
   triageAllIssuesTool,
   triageIssueTool,
   unarchiveProjectItemTool,
   unmarkProjectAsTemplateTool,
-  updateAutomationRuleTool,
   updateDraftIssueTool,
   updateIssueCommentTool,
   updateIssueTool,
@@ -215,47 +190,13 @@ import {
   // Sprint tools
   updateSprintTool,
 } from "./ToolSchemas";
-import type { ToolAnnotations, ToolDefinition } from "./ToolValidator";
-
-/**
- * Convert a Zod schema to JSON Schema.
- *
- * Uses zod 4's native `z.toJSONSchema()`.
- *
- * `zod-to-json-schema` silently produces an EMPTY schema for zod 4 types — it
- * returns `{ type: "object" }` with no `properties` at all rather than
- * throwing. Since the zod 3 -> 4 upgrade every tool has therefore advertised a
- * parameterless input schema, so no MCP client could discover a single tool
- * argument. The native converter emits the full schema.
- *
- * `io: "input"` matters: schemas carry `.default()`s, and the input view is
- * what a caller must satisfy (the output view marks defaulted fields required).
- */
-const toJsonSchema = (schema: ZodTypeAny): Record<string, unknown> =>
-  z.toJSONSchema(schema as never, {
-    io: "input",
-    // Inline definitions: MCP clients expect a self-contained schema per tool.
-    unrepresentable: "any",
-  }) as Record<string, unknown>;
-
-/**
- * Capability groups for compound tools.
- * Control which groups are exposed via MCP_TOOL_GROUPS env var.
- */
-export type CompoundToolGroup = "core" | "ai" | "agents" | "events" | "system";
-
-/**
- * Compound tool definition — extends ToolDefinition with a capability group tag.
- */
-export interface CompoundToolDef<TInput = unknown, TOutput = unknown>
-  extends ToolDefinition<TInput, TOutput> {
-  group: CompoundToolGroup;
-}
+import type { ToolDefinition } from "./ToolValidator";
 
 /**
  * Central registry of all available tools.
  *
- * Internal (granular) tools live in `_internalTools` and are used for executor dispatch.
+ * Internal (granular) tools live in `_internalTools`. They are registered for `execute()`
+ * dispatch/fallback and for tests, and are intentionally NOT exposed in the MCP tool listing.
  * Public (compound) tools live in `_publicTools` and are the only tools exposed to MCP clients.
  */
 export class ToolRegistry {
@@ -267,7 +208,7 @@ export class ToolRegistry {
   /** Compound tools — the tools exposed to MCP clients */
   private _publicTools: Map<string, CompoundToolDef>;
 
-  private _executors: Map<string, (args: any) => Promise<any>>;
+  private _executors: Map<string, (args: unknown) => Promise<unknown>>;
 
   /** Which capability groups are enabled for MCP exposure */
   private _enabledGroups: Set<string>;
@@ -278,7 +219,7 @@ export class ToolRegistry {
     this._executors = new Map();
 
     // Parse MCP_TOOL_GROUPS env var (default: expose all groups)
-    const groups = process.env.MCP_TOOL_GROUPS || "all";
+    const groups = MCP_TOOL_GROUPS || "all";
     this._enabledGroups =
       groups === "all"
         ? new Set<string>(["core", "ai", "agents", "events", "system"])
@@ -324,8 +265,13 @@ export class ToolRegistry {
    * Register an executor function for a tool by name.
    * Executors registered here take priority over ToolDefinition.execute.
    */
-  public registerExecutor(toolName: string, executor: (args: any) => Promise<any>): void {
-    this._executors.set(toolName, executor);
+  public registerExecutor<TArgs>(
+    toolName: string,
+    executor: (args: TArgs) => Promise<unknown>
+  ): void {
+    // Arguments are validated against the tool's schema in `dispatchTool` before
+    // they reach `execute`, so the executor's declared `TArgs` holds at call time.
+    this._executors.set(toolName, executor as (args: unknown) => Promise<unknown>);
   }
 
   /**
@@ -364,32 +310,35 @@ export class ToolRegistry {
   }
 
   /**
-   * Convert compound tools to MCP format for list_tools response.
-   * Only returns tools from enabled capability groups.
-   * discover_tools is always included regardless of group filter.
+   * Names of every registered executor.
+   *
+   * An executor is only reachable through `execute(toolName)`, and the only
+   * caller passes the name of a tool an MCP client called - so a registered
+   * executor whose name is not a public tool name can never run. Exposing the
+   * names lets a test pin that invariant instead of leaving it to be
+   * re-derived by inspection.
    */
-  public getToolsForMCP(): Array<{
-    name: string;
-    title?: string;
-    description: string;
-    inputSchema: Record<string, unknown>;
-    outputSchema?: Record<string, unknown>;
-    annotations?: ToolAnnotations;
-  }> {
+  public getExecutorNames(): string[] {
+    return Array.from(this._executors.keys());
+  }
+
+  /**
+   * Convert compound tools to MCP format for list_tools response.
+   * Only returns tools that are in `preset` (default: the `MCP_TOOL_PRESET` of this
+   * process) AND in an enabled capability group.
+   * discover_tools is always included regardless of the group filter.
+   */
+  public getToolsForMCP(preset: ToolPreset = MCP_TOOL_PRESET): McpToolListing[] {
     const tools: CompoundToolDef[] = [];
     for (const tool of this._publicTools.values()) {
+      if (!presetAllows(preset, tool.name)) {
+        continue;
+      }
       if (tool.name === "discover_tools" || this._enabledGroups.has(tool.group)) {
         tools.push(tool);
       }
     }
-    return tools.map((tool) => ({
-      name: tool.name,
-      title: tool.title,
-      description: tool.description,
-      inputSchema: toJsonSchema(tool.schema),
-      outputSchema: tool.outputSchema ? toJsonSchema(tool.outputSchema) : undefined,
-      annotations: tool.annotations,
-    }));
+    return tools.map(toMcpTool);
   }
 
   /**
@@ -490,14 +439,10 @@ export class ToolRegistry {
     this.registerTool(enhancePRDTool);
     this.registerTool(createTraceabilityMatrixTool);
 
-    // Register automation service tools
-    this.registerTool(createAutomationRuleTool);
-    this.registerTool(updateAutomationRuleTool);
-    this.registerTool(deleteAutomationRuleTool);
-    this.registerTool(getAutomationRuleTool);
-    this.registerTool(listAutomationRulesTool);
-    this.registerTool(enableAutomationRuleTool);
-    this.registerTool(disableAutomationRuleTool);
+    // Register project automation workflow tools
+    this.registerTool(listProjectWorkflowsTool);
+    this.registerTool(getProjectWorkflowTool);
+    this.registerTool(deleteProjectWorkflowTool);
 
     // Register iteration management tools
     this.registerTool(getIterationConfigurationTool);
@@ -512,7 +457,6 @@ export class ToolRegistry {
     this.registerTool(enrichIssuesBulkTool);
     this.registerTool(triageIssueTool);
     this.registerTool(triageAllIssuesTool);
-    this.registerTool(scheduleTriagingTool);
 
     // Register health check tool
     this.registerTool(healthCheckTool);
@@ -599,293 +543,10 @@ export class ToolRegistry {
   /**
    * Register compound tools for MCP exposure.
    * These aggregate granular tools into domain-oriented compound tools
-   * so MCP clients see ~16 tools instead of 131.
+   * so MCP clients see a small set of domain tools instead of every granular tool.
    */
   private registerCompoundTools(): void {
-    const compoundTools: CompoundToolDef[] = [
-      {
-        name: "manage_project",
-        title: "Manage Projects",
-        description:
-          "Manage GitHub Projects (v2): create, list, get, update, delete projects; manage readme, fields, views, items; handle templates and link to repos/teams. Use the `action` field to select the operation.",
-        schema: manageProjectSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "core",
-      },
-      {
-        name: "manage_issues",
-        title: "Manage Issues",
-        description:
-          "Manage GitHub Issues: create, list, get, update issues; manage comments and drafts; search with advanced filters; manage sub-issues. Use the `action` field to select the operation.",
-        schema: manageIssuesSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "core",
-      },
-      {
-        name: "manage_prs",
-        title: "Manage Pull Requests",
-        description:
-          "Manage Pull Requests: create, get, list, update, merge PRs; list and create reviews. Use the `action` field to select the operation.",
-        schema: managePrsSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "core",
-      },
-      {
-        name: "manage_milestones",
-        title: "Manage Milestones",
-        description:
-          "Manage Milestones: create, list, update, delete milestones; get metrics; find overdue and upcoming milestones. Use the `action` field to select the operation.",
-        schema: manageMilestonesSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "core",
-      },
-      {
-        name: "manage_sprints",
-        title: "Manage Sprints",
-        description:
-          "Manage Sprints: create, list, update sprints; get current sprint; add/remove issues; get metrics and plan. Use the `action` field to select the operation.",
-        schema: manageSprintsSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "core",
-      },
-      {
-        name: "manage_labels",
-        title: "Manage Labels",
-        description:
-          "Manage repository Labels: create and list labels. Use the `action` field to select the operation.",
-        schema: manageLabelsSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "core",
-      },
-      {
-        name: "manage_automation",
-        title: "Manage Automation",
-        description:
-          "Manage Automation Rules: create, update, delete, get, list rules; enable and disable rules. Use the `action` field to select the operation.",
-        schema: manageAutomationSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "core",
-      },
-      {
-        name: "manage_iterations",
-        title: "Manage Iterations",
-        description:
-          "Manage Project Iterations: get configuration, current iteration, items; find by date; assign items. Use the `action` field to select the operation.",
-        schema: manageIterationsSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "core",
-      },
-      {
-        name: "manage_events",
-        title: "Manage Events",
-        description:
-          "Manage Events: subscribe to project events, get recent events, replay events. Use the `action` field to select the operation.",
-        schema: manageEventsSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "events",
-      },
-      {
-        name: "manage_status_updates",
-        title: "Manage Status Updates",
-        description:
-          "Manage project Status Updates: create, list, and get status updates. Use the `action` field to select the operation.",
-        schema: manageStatusUpdatesSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "core",
-      },
-      {
-        name: "ai_generate",
-        title: "AI Generation",
-        description:
-          "AI-powered generation: generate/enhance/parse PRDs, add features, get next tasks, analyze complexity, expand tasks, create traceability matrices. Use the `action` field to select the operation.",
-        schema: aiGenerateSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "ai",
-      },
-      {
-        name: "ai_analyze",
-        title: "AI Analysis",
-        description:
-          "AI-powered analysis: enrich issues (single/bulk), triage issues, schedule triaging, suggest labels, detect duplicates, find related issues. Use the `action` field to select the operation.",
-        schema: aiAnalyzeSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "ai",
-      },
-      {
-        name: "ai_plan",
-        title: "AI Planning",
-        description:
-          "AI-powered planning: calculate capacity, prioritize backlog, assess risk, suggest sprint composition, generate roadmaps and visualizations. Use the `action` field to select the operation.",
-        schema: aiPlanSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "ai",
-      },
-      {
-        name: "agent_work",
-        title: "Agent Work",
-        description:
-          "Agent work operations: register agents, checkout/release/complete tasks, send heartbeats, check work status, get task context. Use the `action` field to select the operation.",
-        schema: agentWorkSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "agents",
-      },
-      {
-        name: "agent_manage",
-        title: "Agent Management",
-        description:
-          "Agent management: list/deregister agents, get activity, submit work products, get/set budgets. Use the `action` field to select the operation.",
-        schema: agentManageSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "agents",
-      },
-      {
-        name: "system",
-        title: "System",
-        description:
-          "System operations: health check and project field setup. Use the `action` field to select the operation.",
-        schema: systemSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: false,
-          idempotentHint: true,
-          openWorldHint: true,
-        },
-        group: "system",
-      },
-      {
-        name: "discover_tools",
-        title: "Discover Tools",
-        description:
-          "Discover available compound tools, their actions, and parameters. Always available regardless of group filter.",
-        schema: discoverToolsSchema,
-        annotations: {
-          readOnlyHint: true,
-          destructiveHint: false,
-          idempotentHint: true,
-          openWorldHint: false,
-        },
-        group: "system",
-      },
-      {
-        name: "manage_branches",
-        title: "Manage Branches",
-        description:
-          "Manage GitHub Branch Protection: get, update, and delete a branch's protection rules; list repository branches. Use the `action` field to select the operation.",
-        schema: manageBranchesSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "core",
-      },
-      {
-        name: "manage_releases",
-        title: "Manage Releases",
-        description:
-          "Manage GitHub Releases: create, list, get, update, delete releases; get the latest release. Use the `action` field to select the operation.",
-        schema: manageReleasesSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "core",
-      },
-      {
-        name: "manage_workflows",
-        title: "Manage Workflows",
-        description:
-          "Manage GitHub Actions Workflows: list workflows, trigger dispatch events, inspect run status and logs, list runs, and cancel runs. Use the `action` field to select the operation.",
-        schema: manageWorkflowsSchema,
-        annotations: {
-          readOnlyHint: false,
-          destructiveHint: true,
-          idempotentHint: false,
-          openWorldHint: true,
-        },
-        group: "core",
-      },
-    ];
-
-    for (const tool of compoundTools) {
+    for (const tool of compoundToolDefinitions) {
       this.registerCompoundTool(tool);
     }
   }

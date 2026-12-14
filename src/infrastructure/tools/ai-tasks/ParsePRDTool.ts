@@ -1,13 +1,20 @@
 import { z } from "zod";
-import type { MockPRD } from "../../../domain/ai-types.js";
+import {
+  type AITask,
+  type FeatureRequirement,
+  type PRDSummary,
+  TaskPriority,
+  type TraceabilityMatrix,
+} from "../../../domain/ai-types.js";
 import type { MCPResponse } from "../../../domain/mcp-types.js";
 import { PRDGenerationService } from "../../../services/PRDGenerationService.js";
 import { RequirementsTraceabilityService } from "../../../services/RequirementsTraceabilityService.js";
 import { TaskGenerationService } from "../../../services/TaskGenerationService.js";
+import { logger, redactSecretPatterns } from "../../logger/index.js";
 import { ANNOTATION_PATTERNS } from "../annotations/tool-annotations.js";
 import { PRDParseOutputSchema } from "../schemas/ai-schemas.js";
 import { ToolResultFormatter } from "../ToolResultFormatter.js";
-import type { ToolDefinition, ToolSchema } from "../ToolValidator.js";
+import { type ToolDefinition, type ToolSchema, ToolValidator } from "../ToolValidator.js";
 
 // Schema for parse_prd tool
 const parsePRDSchema = z.object({
@@ -77,7 +84,12 @@ export type ParsePRDArgs = z.infer<typeof parsePRDSchema>;
 /**
  * Implementation function for parse_prd tool (similar to claude-task-master)
  */
-async function executeParsePRD(args: ParsePRDArgs): Promise<MCPResponse> {
+async function executeParsePRD(rawArgs: unknown): Promise<MCPResponse> {
+  const args = ToolValidator.validate(
+    "parse_prd",
+    rawArgs,
+    parsePRDSchema as unknown as ToolSchema<ParsePRDArgs>
+  );
   const taskService = new TaskGenerationService();
   const prdService = new PRDGenerationService();
   const traceabilityService = new RequirementsTraceabilityService();
@@ -118,17 +130,17 @@ async function executeParsePRD(args: ParsePRDArgs): Promise<MCPResponse> {
         });
 
     // Filter tasks by target complexity if specified
+    const targetComplexity = args.targetComplexity;
     let filteredTasks = tasks;
-    if (args.targetComplexity) {
-      filteredTasks = tasks.filter((task) => task.complexity <= args.targetComplexity!);
+    if (targetComplexity) {
+      filteredTasks = tasks.filter((task) => task.complexity <= targetComplexity);
     }
 
     // Create traceability matrix if requested
-    // biome-ignore lint/suspicious/noExplicitAny: unvalidated AI response shape
-    let traceabilityMatrix: any;
+    let traceabilityMatrix: TraceabilityMatrix | undefined;
     if (args.createTraceabilityMatrix) {
-      // Create mock PRD for traceability
-      const mockPRD: MockPRD = {
+      // Summarise the supplied PRD content for traceability
+      const prdSummary: PRDSummary = {
         id: args.projectId || `prd-${Date.now()}`,
         title: "Parsed PRD",
         overview: args.prdContent.substring(0, 500),
@@ -150,7 +162,7 @@ async function executeParsePRD(args: ParsePRDArgs): Promise<MCPResponse> {
 
       traceabilityMatrix = traceabilityService.createTraceabilityMatrix(
         args.projectId || "parsed-project",
-        mockPRD,
+        prdSummary,
         features,
         filteredTasks
       );
@@ -185,33 +197,61 @@ async function executeParsePRD(args: ParsePRDArgs): Promise<MCPResponse> {
       totalUseCases: traceabilityMatrix?.useCases.length || 0,
     });
   } catch (error) {
-    process.stderr.write(`Error in parse_prd tool: ${error}\n`);
-    return ToolResultFormatter.formatSuccess("parse_prd", {
-      error: `Failed to parse PRD: ${error instanceof Error ? error.message : "Unknown error"}`,
-      success: false,
-    });
+    logger.error(`Error in parse_prd tool: ${error}`);
+    // A failed call is an error result, never a success carrying an error:
+    // the dispatcher maps a throw to `isError: true`.
+    const message = redactSecretPatterns(error instanceof Error ? error.message : "Unknown error");
+    if (
+      message.includes("AI service is not available") ||
+      message.includes("API key") ||
+      message.includes("provider")
+    ) {
+      throw new Error(
+        `parse_prd needs an AI provider and none is available (${message}). ` +
+          "Set one of ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY, PERPLEXITY_API_KEY or " +
+          "GOOGLE_VERTEX_PROJECT and restart the server."
+      );
+    }
+    throw new Error(`Failed to parse PRD: ${message}`);
   }
+}
+
+interface ProjectMetrics {
+  totalEffort: number;
+  avgComplexity: number;
+  estimatedDuration: number;
+  tasksByPriority: Record<string, number>;
+  tasksByComplexity: Record<string, number>;
+  featuresByPriority: Record<string, number>;
+  riskLevel: "high" | "medium" | "low";
+}
+
+interface TaskRecommendations {
+  startWithTasks: AITask[];
+  highPriorityTasks: AITask[];
+  complexTasksNeedingBreakdown: AITask[];
+  recommendedFirstSprint: AITask[];
 }
 
 /**
  * Calculate project metrics from tasks and features
  */
-function calculateProjectMetrics(tasks: any[], features: any[]) {
+function calculateProjectMetrics(tasks: AITask[], features: FeatureRequirement[]): ProjectMetrics {
   const totalEffort = tasks.reduce((sum, task) => sum + task.estimatedHours, 0);
   const avgComplexity = tasks.reduce((sum, task) => sum + task.complexity, 0) / tasks.length;
 
-  const tasksByPriority = tasks.reduce((acc, task) => {
+  const tasksByPriority = tasks.reduce<Record<string, number>>((acc, task) => {
     acc[task.priority] = (acc[task.priority] || 0) + 1;
     return acc;
   }, {});
 
-  const tasksByComplexity = tasks.reduce((acc, task) => {
+  const tasksByComplexity = tasks.reduce<Record<string, number>>((acc, task) => {
     const level = task.complexity <= 3 ? "low" : task.complexity <= 7 ? "medium" : "high";
     acc[level] = (acc[level] || 0) + 1;
     return acc;
   }, {});
 
-  const featuresByPriority = features.reduce((acc, feature) => {
+  const featuresByPriority = features.reduce<Record<string, number>>((acc, feature) => {
     acc[feature.priority] = (acc[feature.priority] || 0) + 1;
     return acc;
   }, {});
@@ -230,10 +270,15 @@ function calculateProjectMetrics(tasks: any[], features: any[]) {
 /**
  * Generate task recommendations
  */
-async function generateTaskRecommendations(tasks: any[], _args: ParsePRDArgs) {
+async function generateTaskRecommendations(
+  tasks: AITask[],
+  _args: ParsePRDArgs
+): Promise<TaskRecommendations> {
   // Get high-priority tasks
   const highPriorityTasks = tasks
-    .filter((task) => task.priority === "critical" || task.priority === "high")
+    .filter(
+      (task) => task.priority === TaskPriority.CRITICAL || task.priority === TaskPriority.HIGH
+    )
     .slice(0, 5);
 
   // Get setup/infrastructure tasks
@@ -254,7 +299,9 @@ async function generateTaskRecommendations(tasks: any[], _args: ParsePRDArgs) {
     highPriorityTasks,
     complexTasksNeedingBreakdown: complexTasks,
     recommendedFirstSprint: tasks
-      .filter((task) => task.priority === "critical" || task.priority === "high")
+      .filter(
+        (task) => task.priority === TaskPriority.CRITICAL || task.priority === TaskPriority.HIGH
+      )
       .filter((task) => task.complexity <= 6)
       .slice(0, 8),
   };
@@ -264,12 +311,12 @@ async function generateTaskRecommendations(tasks: any[], _args: ParsePRDArgs) {
  * Format PRD parsing result summary
  */
 function formatPRDParsingResult(
-  tasks: any[],
-  features: any[],
-  metrics: any,
-  recommendations: any,
+  tasks: AITask[],
+  features: FeatureRequirement[],
+  metrics: ProjectMetrics,
+  recommendations: TaskRecommendations,
   args: ParsePRDArgs,
-  traceabilityMatrix?: any
+  traceabilityMatrix?: TraceabilityMatrix
 ): string {
   const sections = [
     "# PRD Parsing Complete",
@@ -317,12 +364,12 @@ function formatPRDParsingResult(
     "",
     "**By Priority:**",
     ...Object.entries(metrics.tasksByPriority).map(
-      ([priority, count]) => `- ${priority}: ${count} task${(count as number) > 1 ? "s" : ""}`
+      ([priority, count]) => `- ${priority}: ${count} task${count > 1 ? "s" : ""}`
     ),
     "",
     "**By Complexity:**",
     ...Object.entries(metrics.tasksByComplexity).map(
-      ([level, count]) => `- ${level}: ${count} task${(count as number) > 1 ? "s" : ""}`
+      ([level, count]) => `- ${level}: ${count} task${count > 1 ? "s" : ""}`
     ),
     ""
   );
@@ -335,14 +382,14 @@ function formatPRDParsingResult(
       "",
       "**By Priority:**",
       ...Object.entries(metrics.featuresByPriority).map(
-        ([priority, count]) => `- ${priority}: ${count} feature${(count as number) > 1 ? "s" : ""}`
+        ([priority, count]) => `- ${priority}: ${count} feature${count > 1 ? "s" : ""}`
       ),
       "",
       "**Top Features:**",
       ...features
         .slice(0, 5)
         .map(
-          (feature: any) =>
+          (feature) =>
             `- ${feature.title} (${feature.priority}, complexity: ${feature.estimatedComplexity}/10)`
         ),
       ""
@@ -357,7 +404,7 @@ function formatPRDParsingResult(
       "",
       "**Start With These Tasks:**",
       ...recommendations.startWithTasks.map(
-        (task: any) => `- ${task.title} (${task.priority}, ${task.estimatedHours}h)`
+        (task) => `- ${task.title} (${task.priority}, ${task.estimatedHours}h)`
       ),
       ""
     );
@@ -367,7 +414,7 @@ function formatPRDParsingResult(
     sections.push(
       "**Complex Tasks Needing Breakdown:**",
       ...recommendations.complexTasksNeedingBreakdown.map(
-        (task: any) => `- ${task.title} (complexity: ${task.complexity}/10)`
+        (task) => `- ${task.title} (complexity: ${task.complexity}/10)`
       ),
       ""
     );
@@ -375,7 +422,7 @@ function formatPRDParsingResult(
 
   if (recommendations.recommendedFirstSprint.length > 0) {
     const sprintEffort = recommendations.recommendedFirstSprint.reduce(
-      (sum: number, task: any) => sum + task.estimatedHours,
+      (sum, task) => sum + task.estimatedHours,
       0
     );
     sections.push(

@@ -1,9 +1,14 @@
 import { ResourceStatus } from "../../../domain/resource-types";
+import { plural } from "../../../domain/text";
 import { getLogger, type ILogger } from "../../logger";
 import type { GitHubConfig } from "../GitHubConfig"; // Fixed import path
 import { GitHubErrorHandler } from "../GitHubErrorHandler";
-import type { GitHubError, OctokitInstance } from "../types";
-import { GitHubApiUtil, type PaginationOptions } from "../util/GitHubApiUtil";
+import { GitHubRequestExecutor } from "../GitHubRequestExecutor";
+import type { OctokitInstance } from "../types";
+import { type ConnectionPage, collectConnection } from "../util/paginate";
+
+/** Parameters every repository-scoped REST endpoint takes; `rest()` fills them in. */
+type RepoScopedParams = { owner: string; repo: string };
 
 export interface IGitHubRepository {
   readonly octokit: OctokitInstance;
@@ -12,8 +17,8 @@ export interface IGitHubRepository {
 
 export abstract class BaseGitHubRepository implements IGitHubRepository {
   private readonly errorHandler: GitHubErrorHandler;
-  protected readonly retryAttempts: number = 3;
-  protected readonly apiUtil: GitHubApiUtil;
+  /** Shared with every other repository (and the factory) built on the same Octokit. */
+  protected readonly executor: GitHubRequestExecutor;
   protected readonly logger: ILogger;
 
   constructor(
@@ -21,7 +26,7 @@ export abstract class BaseGitHubRepository implements IGitHubRepository {
     public readonly config: GitHubConfig
   ) {
     this.errorHandler = new GitHubErrorHandler();
-    this.apiUtil = GitHubApiUtil.getInstance();
+    this.executor = GitHubRequestExecutor.for(octokit);
     this.logger = getLogger(this.constructor.name);
   }
 
@@ -33,94 +38,15 @@ export abstract class BaseGitHubRepository implements IGitHubRepository {
     return this.config.repo;
   }
 
-  protected get token(): string {
-    return this.config.token;
-  }
-
   /**
-   * Execute operation with automatic retries and rate limit handling
-   */
-  protected async withRetry<T>(operation: () => Promise<T>, context?: string): Promise<T> {
-    let lastError: unknown;
-    let error: unknown;
-
-    for (let attempt = 0; attempt < this.retryAttempts; attempt++) {
-      try {
-        // Check if we should throttle due to rate limits
-        if (await this.apiUtil.shouldThrottle(this.octokit)) {
-          const delay = await this.apiUtil.calculateRequestDelay(this.octokit);
-          await new Promise((resolve) => setTimeout(resolve, delay));
-        }
-
-        return await operation();
-      } catch (e) {
-        error = e;
-        lastError = e;
-
-        const isRetryable = this.errorHandler.isRetryableError(error);
-        const isLastAttempt = attempt === this.retryAttempts - 1;
-
-        if (!isRetryable || isLastAttempt) {
-          throw this.errorHandler.handleError(
-            error,
-            isLastAttempt ? `${context} (max retries exceeded)` : context
-          );
-        }
-
-        const headers = (error as GitHubError)?.response?.headers || {};
-        const delay = this.errorHandler.calculateRetryDelay(headers);
-        await new Promise((resolve) => setTimeout(resolve, delay));
-      }
-    }
-
-    throw this.errorHandler.handleError(lastError, context);
-  }
-
-  /**
-   * Execute GraphQL query with rate limiting support
+   * Execute GraphQL query through the shared throttle/retry path
    */
   protected async graphql<T>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
-    return this.withRetry(
-      () =>
-        this.octokit.graphql<T>(query, {
-          ...variables,
-          owner: this.owner,
-          repo: this.repo,
-        }),
+    return this.executor.graphql<T>(
+      this.octokit,
+      query,
+      { owner: this.owner, repo: this.repo, ...variables },
       "executing GraphQL query"
-    );
-  }
-
-  /**
-   * Execute GraphQL query with preview feature headers
-   *
-   * Some GitHub GraphQL APIs require preview headers to be enabled.
-   * For example, sub-issues require the 'sub_issues' feature flag.
-   *
-   * @param query - The GraphQL query string
-   * @param variables - Variables for the query
-   * @param features - Array of feature flags (e.g., ['sub_issues'])
-   * @returns The query result
-   */
-  protected async graphqlWithFeatures<T>(
-    query: string,
-    variables: Record<string, unknown> = {},
-    features: string[] = []
-  ): Promise<T> {
-    const headers: Record<string, string> = {};
-    if (features.length > 0) {
-      headers["GraphQL-Features"] = features.join(",");
-    }
-
-    return this.withRetry(
-      () =>
-        this.octokit.graphql<T>(query, {
-          ...variables,
-          owner: this.owner,
-          repo: this.repo,
-          headers,
-        }),
-      `executing GraphQL query with features: ${features.join(",")}`
     );
   }
 
@@ -170,44 +96,28 @@ export abstract class BaseGitHubRepository implements IGitHubRepository {
    * Resolve an owner login (user or organization) to its GitHub node ID
    *
    * GraphQL mutations like createProjectV2 require the owner's node ID
-   * (e.g. 'U_kgDO...' or 'O_kgDO...'), not the login. Resolves users first,
-   * then falls back to organizations.
+   * (e.g. 'U_kgDO...' or 'O_kgDO...'), not the login. Query both owner types
+   * directly because GitHub rejects user(login:) for organization logins.
    *
    * @param login - The owner login (e.g. 'octocat' or 'github')
    * @returns The node ID of the user or organization
    * @throws Error if neither a user nor an organization resolves
    */
   protected async resolveOwnerNodeId(login: string): Promise<string> {
-    const userQuery = `
-      query GetUserNodeId($login: String!) {
-        user(login: $login) {
+    const query = `
+      query GetOwnerNodeId($login: String!) {
+        repositoryOwner(login: $login) {
           id
         }
       }
     `;
 
     interface OwnerNodeIdResponse {
-      user?: { id: string } | null;
-      organization?: { id: string } | null;
+      repositoryOwner: { id: string } | null;
     }
 
-    const userResponse = await this.graphql<OwnerNodeIdResponse>(userQuery, { login });
-    if (userResponse.user?.id) {
-      return userResponse.user.id;
-    }
-
-    const orgQuery = `
-      query GetOrganizationNodeId($login: String!) {
-        organization(login: $login) {
-          id
-        }
-      }
-    `;
-
-    const orgResponse = await this.graphql<OwnerNodeIdResponse>(orgQuery, { login });
-    if (orgResponse.organization?.id) {
-      return orgResponse.organization.id;
-    }
+    const response = await this.graphql<OwnerNodeIdResponse>(query, { login });
+    if (response.repositoryOwner?.id) return response.repositoryOwner.id;
 
     throw new Error(`Could not resolve owner '${login}' to a GitHub user or organization`);
   }
@@ -266,12 +176,16 @@ export abstract class BaseGitHubRepository implements IGitHubRepository {
     if (names.length === 0) return [];
 
     const query = `
-      query($owner: String!, $repo: String!, $first: Int!) {
+      query($owner: String!, $repo: String!, $first: Int!, $after: String) {
         repository(owner: $owner, name: $repo) {
-          labels(first: $first) {
+          labels(first: $first, after: $after) {
             nodes {
               id
               name
+            }
+            pageInfo {
+              hasNextPage
+              endCursor
             }
           }
         }
@@ -280,23 +194,81 @@ export abstract class BaseGitHubRepository implements IGitHubRepository {
 
     interface LabelsResponse {
       repository: {
-        labels: {
-          nodes: Array<{ id: string; name: string }>;
-        };
+        labels: ConnectionPage<{ id: string; name: string }>;
       } | null;
     }
 
-    const response = await this.graphql<LabelsResponse>(query, {
-      owner: this.owner,
-      repo: this.repo,
-      first: 100,
-    });
-
-    const nameToId = new Map(
-      (response.repository?.labels.nodes ?? []).map((label) => [label.name, label.id])
+    const labels = await collectConnection<{ id: string; name: string }>(
+      async (after) => {
+        const response = await this.graphql<LabelsResponse>(query, {
+          owner: this.owner,
+          repo: this.repo,
+          first: 100,
+          after,
+        });
+        return response.repository?.labels;
+      },
+      this.logger,
+      `Labels of ${this.owner}/${this.repo}`
     );
 
+    const nameToId = new Map(labels.map((label) => [label.name, label.id]));
+
     return names.map((name) => nameToId.get(name)).filter((id): id is string => id != null);
+  }
+
+  /**
+   * Resolve user logins to their GitHub node IDs.
+   *
+   * `assigneeIds` on createIssue/updateIssue takes user node IDs, but callers
+   * pass logins (e.g. 'octocat'). Values that already look like user node IDs
+   * (`U_…`, `BOT_…`, or legacy base64 `04:User<n>` / `03:Bot<n>`) are passed through untouched. Logins
+   * are looked up with `user(login:)` (one query each, in parallel).
+   *
+   * Unlike labels, an unknown login is an error, not a skip: labels are
+   * frequently defaulted by the server (e.g. 'priority:medium'), whereas an
+   * assignee is always an explicit caller choice, and silently creating an
+   * issue with nobody assigned hides the typo.
+   *
+   * @param logins - Logins (or node IDs) to resolve
+   * @returns Node IDs in the caller's order
+   * @throws Error naming every login that does not exist
+   */
+  protected async resolveUserNodeIds(logins: string[] = []): Promise<string[]> {
+    if (logins.length === 0) return [];
+
+    const query = `
+      query GetUserNodeId($login: String!) {
+        user(login: $login) {
+          id
+        }
+      }
+    `;
+
+    interface UserNodeIdResponse {
+      user: { id: string } | null;
+    }
+
+    // Legacy IDs are base64("04:User<n>") / base64("03:Bot<n>"); bare "MDQ6" is not
+    // distinctive enough, since it could be a real login.
+    const nodeIdPattern =
+      /^(?:(?:U_|BOT_)[A-Za-z0-9_-]+|MDQ6VXNlcj[A-Za-z0-9+/=]+|MDM6Qm90[A-Za-z0-9+/=]*)$/;
+    const missing: string[] = [];
+
+    const ids = await Promise.all(
+      logins.map(async (login) => {
+        if (nodeIdPattern.test(login)) return login;
+        const response = await this.graphql<UserNodeIdResponse>(query, { login });
+        if (!response.user) missing.push(login);
+        return response.user?.id;
+      })
+    );
+
+    if (missing.length > 0) {
+      throw new Error(`GitHub ${plural(missing.length, "user")} not found: ${missing.join(", ")}`);
+    }
+
+    return ids.filter((id): id is string => id !== undefined);
   }
 
   /**
@@ -310,81 +282,17 @@ export abstract class BaseGitHubRepository implements IGitHubRepository {
   /**
    * Execute REST API call with rate limiting support
    */
-  protected async rest<T>(
-    operation: (params: any) => Promise<{ data: T }>,
-    params?: Record<string, unknown>
+  protected async rest<T, P extends RepoScopedParams>(
+    operation: (params: P) => Promise<{ data: T }>,
+    params?: Omit<P, keyof RepoScopedParams>
   ): Promise<T> {
-    const result = await this.withRetry(
-      () => operation(this.getRequestParams(params)),
+    const scoped = { owner: this.owner, repo: this.repo, ...params } as P;
+    const result = await this.executor.run(
+      "rest",
+      () => operation(scoped),
       "executing REST API call"
     );
     return result.data;
-  }
-
-  /**
-   * Execute paginated REST API call with comprehensive pagination support
-   */
-  protected async paginatedRest<T>(
-    operation: (params: any) => Promise<{ data: T[] }>,
-    params?: Record<string, unknown>,
-    paginationOptions?: PaginationOptions
-  ): Promise<T[]> {
-    const finalParams = this.getRequestParams(params);
-
-    return this.apiUtil.paginateRequest<T>(
-      (paginationParams) =>
-        operation({
-          ...finalParams,
-          ...paginationParams,
-        }),
-      paginationOptions
-    );
-  }
-
-  /**
-   * Execute paginated GraphQL query with cursor-based pagination support
-   */
-  protected async paginatedGraphQL<T>(
-    query: string,
-    getNodesAndPageInfo: (data: any) => {
-      pageInfo: { hasNextPage: boolean; endCursor?: string };
-      nodes: T[];
-    },
-    variables: Record<string, unknown> = {},
-    options: {
-      pageSize?: number;
-      maxItems?: number;
-      initialCursor?: string;
-    } = {}
-  ): Promise<T[]> {
-    return this.apiUtil.paginateGraphQL<T>(async ({ cursor, pageSize }) => {
-      const data = await this.graphql(query, {
-        ...variables,
-        first: pageSize,
-        after: cursor,
-        owner: this.owner,
-        repo: this.repo,
-      });
-
-      return getNodesAndPageInfo(data);
-    }, options);
-  }
-
-  /**
-   * Get rate limit information
-   */
-  protected async getRateLimit() {
-    return this.apiUtil.getRateLimit(this.octokit);
-  }
-
-  protected getRequestParams<T extends Record<string, unknown>>(
-    params?: Partial<T>
-  ): T & { owner: string; repo: string } {
-    return {
-      owner: this.owner,
-      repo: this.repo,
-      ...params,
-    } as T & { owner: string; repo: string };
   }
 
   protected toISOString(date: string | Date): string {

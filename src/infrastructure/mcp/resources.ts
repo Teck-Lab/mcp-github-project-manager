@@ -1,16 +1,24 @@
 import type { McpServer } from "@modelcontextprotocol/server";
-import { INTERNAL_ERROR, ProtocolError } from "@modelcontextprotocol/server";
-import { GITHUB_OWNER, GITHUB_REPO, GITHUB_TOKEN } from "../../env";
+import {
+  INTERNAL_ERROR,
+  INVALID_PARAMS,
+  ProtocolError,
+  ResourceTemplate,
+} from "@modelcontextprotocol/server";
+import { InsightRoleSchema } from "../../domain/insights/types";
+import { GITHUB_OWNER, GITHUB_REPO } from "../../env";
 import type { AIServiceFactory } from "../../services/ai/AIServiceFactory";
+import type { InsightService } from "../../services/insights/InsightService";
 import type { ProjectManagementService } from "../../services/ProjectManagementService";
 import type { AgentStore } from "../agent/AgentStore";
+import { GitHubAuthUnavailableError } from "../github/auth/GitHubAuth";
+import { resolveGitHubAuth } from "../github/auth/resolveGitHubAuth";
 import type { ILogger } from "../logger/index";
+import type { ToolPreset } from "../tools/compound/tool-presets";
 import type { ToolRegistry } from "../tools/ToolRegistry";
+import { sortedPublicTools } from "./register-tools";
 
-/**
- * v2 compatibility aliases (McpError -> ProtocolError, ErrorCode enum ->
- * constants). See `src/index.ts` for the full explanation.
- */
+/** v2 SDK: `McpError` is `ProtocolError`; error codes are plain numeric constants. */
 const McpError = ProtocolError;
 const ErrorCode = { InternalError: INTERNAL_ERROR } as const;
 
@@ -22,6 +30,14 @@ export interface RegisterResourcesDeps {
   aiFactory: AIServiceFactory;
   logger: ILogger;
   serverVersion: string;
+  /** The preset this connection lists tools for; absent = the process default (`MCP_TOOL_PRESET`). */
+  toolPreset?: ToolPreset;
+  /** The role digest resource; absent = not registered. */
+  attention?: {
+    insights: Pick<InsightService, "list">;
+    /** The project to digest (`PROJECT_ID`); empty = not configured. */
+    projectId: string;
+  };
 }
 
 function jsonResource(uri: URL, data: unknown) {
@@ -37,7 +53,78 @@ function jsonResource(uri: URL, data: unknown) {
 }
 
 /**
- * Registers the six `github://…` MCP resources.
+ * How the server currently authenticates to GitHub: mode and source only, never
+ * any token material. `configured: false` when no credential is available.
+ */
+function describeGitHubAuth():
+  | { configured: true; mode: string; source: string }
+  | { configured: false } {
+  try {
+    const { mode, source } = resolveGitHubAuth();
+    return { configured: true, mode, source };
+  } catch (error) {
+    if (error instanceof GitHubAuthUnavailableError) return { configured: false };
+    throw error;
+  }
+}
+
+/** Registers `github://attention/{role}`: the role's attention digest for the configured project. */
+function registerAttentionResource(
+  server: McpServer,
+  attention: NonNullable<RegisterResourcesDeps["attention"]>,
+  logger: ILogger
+): void {
+  server.registerResource(
+    "attention",
+    new ResourceTemplate("github://attention/{role}", {
+      list: async () => ({
+        resources: InsightRoleSchema.options.map((role) => ({
+          uri: `github://attention/${role}`,
+          name: `Attention: ${role}`,
+          mimeType: "application/json",
+        })),
+      }),
+    }),
+    {
+      title: "Attention Digest",
+      description:
+        "What needs a role's attention in the configured project (PROJECT_ID), ranked, with the next calls. Roles: exec, pm, em, orchestrator, worker, reviewer.",
+      mimeType: "application/json",
+    },
+    async (uri, variables) => {
+      logger.debug(`Resource read: ${uri.href}`);
+      const role = InsightRoleSchema.safeParse(variables.role);
+      if (!role.success) {
+        throw new McpError(
+          INVALID_PARAMS,
+          `Unknown role "${String(variables.role)}". Use one of: ${InsightRoleSchema.options.join(", ")}.`
+        );
+      }
+      if (!attention.projectId) {
+        throw new McpError(
+          ErrorCode.InternalError,
+          "The attention digest needs PROJECT_ID (a GitHub Project node id) set on the server."
+        );
+      }
+      try {
+        return jsonResource(
+          uri,
+          await attention.insights.list({ projectId: attention.projectId, role: role.data })
+        );
+      } catch (error) {
+        logger.error(`Failed to read ${uri.href}`, error);
+        throw new McpError(
+          ErrorCode.InternalError,
+          `Failed to build the attention digest: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    }
+  );
+}
+
+/**
+ * Registers the six `github://…` MCP resources, plus the attention digest when
+ * `deps.attention` is given.
  *
  * Resources are read-only, addressable state snapshots — unlike tools, a
  * client lists and reads them directly for "what's the current state"
@@ -47,13 +134,14 @@ function jsonResource(uri: URL, data: unknown) {
  */
 export function registerResources(server: McpServer, deps: RegisterResourcesDeps): void {
   const { service, toolRegistry, agentStore, aiFactory, logger, serverVersion } = deps;
+  if (deps.attention) registerAttentionResource(server, deps.attention, logger);
 
   server.registerResource(
     "config",
     "github://config",
     {
       title: "Server Configuration",
-      description: "Target repository, GitHub token status, and AI provider availability.",
+      description: "Target repository, GitHub auth mode, and AI provider availability.",
       mimeType: "application/json",
     },
     async (uri) => {
@@ -63,7 +151,7 @@ export function registerResources(server: McpServer, deps: RegisterResourcesDeps
         return jsonResource(uri, {
           owner: GITHUB_OWNER,
           repo: GITHUB_REPO,
-          tokenConfigured: Boolean(GITHUB_TOKEN),
+          auth: describeGitHubAuth(),
           serverVersion,
           ai: {
             available: ai.hasAnyProvider,
@@ -93,7 +181,7 @@ export function registerResources(server: McpServer, deps: RegisterResourcesDeps
     async (uri) => {
       logger.debug(`Resource read: ${uri.href}`);
       try {
-        const projects = await service.listProjects();
+        const projects = await service.projects.listProjects();
         return jsonResource(uri, projects);
       } catch (error) {
         logger.error("Failed to read github://projects resource", error);
@@ -116,7 +204,7 @@ export function registerResources(server: McpServer, deps: RegisterResourcesDeps
     async (uri) => {
       logger.debug(`Resource read: ${uri.href}`);
       try {
-        const sprint = await service.getCurrentSprint();
+        const sprint = await service.sprints.getCurrentSprint();
         return jsonResource(uri, sprint);
       } catch (error) {
         logger.error("Failed to read github://sprints/current resource", error);
@@ -139,7 +227,7 @@ export function registerResources(server: McpServer, deps: RegisterResourcesDeps
     async (uri) => {
       logger.debug(`Resource read: ${uri.href}`);
       try {
-        const milestones = await service.listMilestones("open");
+        const milestones = await service.milestones.listMilestones("open", "due_on", "asc");
         return jsonResource(uri, milestones);
       } catch (error) {
         logger.error("Failed to read github://milestones resource", error);
@@ -185,12 +273,14 @@ export function registerResources(server: McpServer, deps: RegisterResourcesDeps
     async (uri) => {
       logger.debug(`Resource read: ${uri.href}`);
       try {
-        const tools = toolRegistry.getToolsForMCP().map((tool) => ({
-          name: tool.name,
-          title: tool.title,
-          description: tool.description,
-          annotations: tool.annotations,
-        }));
+        const tools = sortedPublicTools(toolRegistry.getToolsForMCP(deps.toolPreset)).map(
+          (tool) => ({
+            name: tool.name,
+            title: tool.title,
+            description: tool.description,
+            annotations: tool.annotations,
+          })
+        );
         return jsonResource(uri, { count: tools.length, tools });
       } catch (error) {
         logger.error("Failed to read github://tools resource", error);

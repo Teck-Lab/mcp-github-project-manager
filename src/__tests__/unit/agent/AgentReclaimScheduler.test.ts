@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, type Mock, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import {
   AgentReclaimScheduler,
   type AgentReclaimSchedulerConfig,
@@ -11,14 +11,16 @@ function makeConfig(
   return {
     enabled: true,
     intervalMs: 300000,
-    staleAfterMinutes: 30,
     ...overrides,
   };
 }
 
 describe("AgentReclaimScheduler", () => {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let mockCheckout: { reclaimStaleTasks: Mock<any> };
+  let mockCheckout: {
+    reclaimStaleTasks: Mock<
+      () => Promise<{ reclaimed: number; details: Array<{ agentId: string; taskId: string }> }>
+    >;
+  };
   let scheduler: AgentReclaimScheduler;
 
   beforeEach(() => {
@@ -59,15 +61,16 @@ describe("AgentReclaimScheduler", () => {
     expect(mockCheckout.reclaimStaleTasks).not.toHaveBeenCalled();
   });
 
-  it("arms the interval and sweeps on each tick", async () => {
-    scheduler = create({ intervalMs: 300000, staleAfterMinutes: 15 });
+  it("arms the interval and sweeps on each tick, leaving each agent's limit to the team policy", async () => {
+    scheduler = create({ intervalMs: 300000 });
     scheduler.start();
 
     expect(scheduler.running).toBe(true);
 
     await vi.advanceTimersByTimeAsync(300000);
     expect(mockCheckout.reclaimStaleTasks).toHaveBeenCalledTimes(1);
-    expect(mockCheckout.reclaimStaleTasks).toHaveBeenCalledWith(15);
+    // No flat limit: the service judges every agent against its role's limit in the policy.
+    expect(mockCheckout.reclaimStaleTasks).toHaveBeenCalledWith();
 
     await vi.advanceTimersByTimeAsync(300000);
     expect(mockCheckout.reclaimStaleTasks).toHaveBeenCalledTimes(2);
@@ -96,11 +99,11 @@ describe("AgentReclaimScheduler", () => {
       reclaimed: 3,
       details: [{ agentId: "a1", taskId: "42" }],
     });
-    scheduler = create({ staleAfterMinutes: 20 });
+    scheduler = create();
 
     const result = await scheduler.runSweep();
 
-    expect(mockCheckout.reclaimStaleTasks).toHaveBeenCalledWith(20);
+    expect(mockCheckout.reclaimStaleTasks).toHaveBeenCalledWith();
     expect(result.reclaimed).toBe(3);
   });
 
@@ -108,7 +111,7 @@ describe("AgentReclaimScheduler", () => {
     let resolveSweep: (v: {
       reclaimed: number;
       details: Array<{ agentId: string; taskId: string }>;
-    }) => void;
+    }) => void = () => {};
     mockCheckout.reclaimStaleTasks.mockImplementation(
       () =>
         new Promise((res) => {
@@ -123,7 +126,7 @@ describe("AgentReclaimScheduler", () => {
     expect(second.reclaimed).toBe(0);
     expect(mockCheckout.reclaimStaleTasks).toHaveBeenCalledTimes(1);
 
-    resolveSweep!({ reclaimed: 1, details: [{ agentId: "a1", taskId: "7" }] });
+    resolveSweep({ reclaimed: 1, details: [{ agentId: "a1", taskId: "7" }] });
     await expect(first).resolves.toEqual({ reclaimed: 1 });
   });
 
@@ -142,19 +145,30 @@ describe("AgentReclaimScheduler", () => {
     expect(mockCheckout.reclaimStaleTasks).not.toHaveBeenCalled();
   });
 
-  it("aborts a hung sweep via the time budget and resets the guard", async () => {
-    mockCheckout.reclaimStaleTasks.mockImplementation(
-      () => new Promise(() => {}) // never resolves
+  it("times out a hung sweep but keeps the guard until it settles", async () => {
+    let finishHung: (value: { reclaimed: number; details: [] }) => void = () => {};
+    mockCheckout.reclaimStaleTasks.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishHung = resolve;
+        })
     );
     scheduler = create({ sweepTimeoutMs: 1000 });
 
     const sweep = scheduler.runSweep();
     await vi.advanceTimersByTimeAsync(1000);
-
     await expect(sweep).resolves.toEqual({ reclaimed: 0 });
-    // Guard reset — later sweeps are not permanently blocked.
-    mockCheckout.reclaimStaleTasks.mockResolvedValue({ reclaimed: 1, details: [] });
+
+    // The underlying sweep is still running: a new sweep must not overlap it.
+    await expect(scheduler.runSweep()).resolves.toEqual({ reclaimed: 0 });
+    expect(mockCheckout.reclaimStaleTasks).toHaveBeenCalledTimes(1);
+
+    // Once the hung sweep settles the guard is released.
+    finishHung({ reclaimed: 0, details: [] });
+    await vi.advanceTimersByTimeAsync(0);
+    mockCheckout.reclaimStaleTasks.mockResolvedValueOnce({ reclaimed: 1, details: [] });
     await expect(scheduler.runSweep()).resolves.toEqual({ reclaimed: 1 });
+    expect(mockCheckout.reclaimStaleTasks).toHaveBeenCalledTimes(2);
   });
 
   it("recovers after a failed sweep (next sweep still runs)", async () => {

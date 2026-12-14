@@ -62,6 +62,21 @@ export interface Agent {
   metadata?: Record<string, unknown>;
   parentAgentId?: string;
   budget?: AgentBudget;
+  /** Authenticated principal that registered the agent over `/mcp`; absent for stdio registrations. */
+  ownerPrincipal?: string;
+  /**
+   * A rejected task held for the agent that authored it: until `until`, the
+   * claiming pool does not offer `taskId` to anyone else, so the rework goes
+   * back to the author who has the context.
+   */
+  reworkReservation?: ReworkReservation;
+}
+
+/** The hold a rejection puts on a task for its author. */
+export interface ReworkReservation {
+  taskId: string;
+  /** ISO time the hold ends. */
+  until: string;
 }
 
 export const AgentSchema = z.object({
@@ -78,6 +93,8 @@ export const AgentSchema = z.object({
   metadata: z.record(z.string(), z.unknown()).optional(),
   parentAgentId: z.string().optional(),
   budget: z.lazy(() => AgentBudgetSchema).optional(),
+  ownerPrincipal: z.string().optional(),
+  reworkReservation: z.object({ taskId: z.string().min(1), until: z.string() }).optional(),
 });
 
 // ============================================================================
@@ -116,9 +133,47 @@ export type BudgetResetPeriod = "daily" | "weekly" | "monthly" | "never";
 
 export const BudgetResetPeriodSchema = z.enum(["daily", "weekly", "monthly", "never"]);
 
+/**
+ * Stable code of an expected refusal by the task lifecycle (checkout, release,
+ * complete, heartbeat, review). A refusal is a business answer, not an error:
+ * `success: false` always carries one of these.
+ */
+export type TaskRefusalCode =
+  | "INVALID_TASK_ID"
+  | "AGENT_NOT_FOUND"
+  | "NOT_TASK_OWNER"
+  | "NOT_HOLDING_TASK"
+  | "SUBAGENT_CANNOT_CHECKOUT"
+  | "TASK_ALREADY_HELD"
+  | "DEBITS_UNSETTLED"
+  | "BUDGET_EXHAUSTED"
+  | "VIEW_UNUSABLE"
+  | "ISSUE_NOT_IN_PROJECT"
+  | "NO_TASK_AVAILABLE"
+  | "TASK_NOT_CLAIMABLE"
+  | "TASK_BLOCKED"
+  | "PROJECT_FIELDS_MISSING"
+  | "CLAIM_CONFLICT"
+  | "CLAIM_LOST"
+  | "CLAIM_HELD"
+  | "RELEASE_FAILED"
+  | "CLOSE_FAILED"
+  | "CLAIM_CLEAR_FAILED"
+  | "FEEDBACK_NOT_RECORDED"
+  | "SELF_REVIEW"
+  | "NOT_IN_REVIEW"
+  | "REVIEW_REQUIRED"
+  | "PR_REQUIRED"
+  | "PR_NOT_FOUND"
+  | "PR_NOT_LINKED"
+  | "FEEDBACK_REQUIRED"
+  | "INVALID_HEARTBEAT_STATUS";
+
 /** Result of a task checkout operation. */
 export interface TaskCheckoutResult {
   success: boolean;
+  /** Present when `success` is false. */
+  code?: TaskRefusalCode;
   issueId?: string;
   issueNumber?: number;
   issueTitle?: string;
@@ -129,11 +184,14 @@ export interface TaskCheckoutResult {
   claimedAt?: string;
   /** For AI-assisted selection: why this task was chosen. */
   selectionRationale?: string;
+  /** Newest rejection feedback recorded on the task's own issue; present when the task is being reworked. */
+  reworkFeedback?: { body: string; rejectedAt: string };
   message: string;
 }
 
 export const TaskCheckoutResultSchema = z.object({
   success: z.boolean(),
+  code: z.string().optional(),
   issueId: z.string().optional(),
   issueNumber: z.number().optional(),
   issueTitle: z.string().optional(),
@@ -143,6 +201,7 @@ export const TaskCheckoutResultSchema = z.object({
   branchSuggestion: z.string().optional(),
   claimedAt: z.string().optional(),
   selectionRationale: z.string().optional(),
+  reworkFeedback: z.object({ body: z.string(), rejectedAt: z.string() }).optional(),
   message: z.string(),
 });
 
@@ -191,6 +250,10 @@ export interface WorkProduct {
   filesChanged: string[];
   testResults?: TestResults;
   summary: string;
+  /** Why there is no PR; accepted only when the work-loop policy does not require a linked PR. */
+  noPrReason?: string;
+  /** When the submitting agent claimed the task; stamped at submit so cycle time is claim → submission. */
+  claimedAt?: string;
   submittedAt: string;
 }
 
@@ -205,6 +268,8 @@ export const WorkProductSchema = z.object({
   filesChanged: z.array(z.string()),
   testResults: z.lazy(() => TestResultsSchema).optional(),
   summary: z.string(),
+  noPrReason: z.string().optional(),
+  claimedAt: z.string().optional(),
   submittedAt: z.string(),
 });
 
@@ -422,13 +487,11 @@ export interface AgentActivityEntry {
     isExhausted: boolean;
   };
   completedToday: number;
-  /** Recent heartbeat history (most recent first). */
-  heartbeatHistory?: Array<{
-    timestamp: string;
-    status: string;
-    progress?: number;
-    progressSummary?: string;
-  }>;
+  /**
+   * Where `lastHeartbeat` came from: the claimed project item for a working
+   * agent, the registry for an idle one.
+   */
+  heartbeatSource?: "project_item" | "registry";
 }
 
 export const AgentActivityEntrySchema = z.object({
@@ -460,16 +523,7 @@ export const AgentActivityEntrySchema = z.object({
     })
     .optional(),
   completedToday: z.number(),
-  heartbeatHistory: z
-    .array(
-      z.object({
-        timestamp: z.string(),
-        status: z.string(),
-        progress: z.number().optional(),
-        progressSummary: z.string().optional(),
-      })
-    )
-    .optional(),
+  heartbeatSource: z.enum(["project_item", "registry"]).optional(),
 });
 
 // ============================================================================
@@ -499,8 +553,21 @@ export const MAX_AGENT_HIERARCHY_DEPTH = 5;
  */
 export const MAX_AGENT_CHILDREN = 20;
 
-/** Label used to identify the agent registry issue. */
+/**
+ * Label of the LEGACY agent registry issue. The registry no longer lives in an
+ * issue; this is only used to find an old registry issue to migrate.
+ */
 export const AGENT_REGISTRY_LABEL = "agent-registry";
+
+/**
+ * Orphan branch that holds the agent registry file. The registry is stored
+ * through the GitHub Contents API with sha compare-and-swap, which an issue
+ * body cannot offer.
+ */
+export const AGENT_REGISTRY_BRANCH = "agent-registry";
+
+/** Path of the registry file on {@link AGENT_REGISTRY_BRANCH}. */
+export const AGENT_REGISTRY_FILE = "registry.json";
 
 /** Comment marker for structured work product data. */
 export const WORK_PRODUCT_MARKER = "<!-- agent-work-product:";
@@ -512,6 +579,10 @@ export const AGENT_FIELDS = {
   STATUS: "agent_status",
   WORK_BRANCH: "agent_work_branch",
   PR_NUMBER: "agent_pr_number",
+  /** ISO timestamp (TEXT, not DATE: a DATE field is day-granular) of the last heartbeat on the claimed item. */
+  HEARTBEAT_AT: "agent_heartbeat_at",
+  /** 0-100 progress of the claimed item, as last reported by its agent. */
+  PROGRESS: "agent_progress",
 } as const;
 
 /** Valid values for the agent_status project field. */
@@ -534,12 +605,14 @@ export interface AgentMetricEntry {
   role: AgentRole;
   status: AgentOperationalStatus;
   tasksCompleted: number;
+  /** Work products submitted since 00:00 UTC today (within the scanned window). */
+  completedToday: number;
   tasksInProgress: number;
   currentTaskId?: string;
   currentTaskTitle?: string;
   budgetUsagePercent: number;
   isStale: boolean;
-  /** Average task duration in minutes (from completed work products), if known. */
+  /** Average claim → submission minutes over work products that recorded a claim time; absent when none did. */
   averageCycleTimeMinutes?: number;
 }
 
@@ -549,6 +622,7 @@ export const AgentMetricEntrySchema = z.object({
   role: AgentRoleSchema,
   status: AgentOperationalStatusSchema,
   tasksCompleted: z.number(),
+  completedToday: z.number(),
   tasksInProgress: z.number(),
   currentTaskId: z.string().optional(),
   currentTaskTitle: z.string().optional(),

@@ -12,7 +12,7 @@ vi.mock("@octokit/rest");
 
 describe("GitHubProjectRepository", () => {
   // createProjectV2 takes GraphQL node IDs, not the owner login / repo name, so
-  // `create()` resolves them first via GetUserNodeId + GetRepositoryNodeId.
+  // `create()` resolves them first via GetOwnerNodeId + GetRepositoryNodeId.
   const OWNER_NODE_ID = "U_kgDOtest-owner";
   const REPO_NODE_ID = "R_kgDOtest-repo";
 
@@ -27,12 +27,12 @@ describe("GitHubProjectRepository", () => {
     // Create mock Octokit instance
     mockOctokit = {
       graphql: vi.fn(),
-    } as any;
+    } as unknown as Mocked<Octokit>;
 
     (Octokit as MockedClass<typeof Octokit>).mockImplementation(() => mockOctokit);
 
     // Create configuration
-    config = new GitHubConfig("test-owner", "test-repo", "test-token");
+    config = new GitHubConfig("test-owner", "test-repo");
 
     // Create repository instance with octokit
     repository = new GitHubProjectRepository(mockOctokit, config);
@@ -63,6 +63,8 @@ describe("GitHubProjectRepository", () => {
         id: "PVT_kwDOLhQ7gc4AOEbH",
         title: projectData.title,
         shortDescription: projectData.shortDescription,
+        number: 7,
+        url: "https://github.com/orgs/test-owner/projects/7",
         closed: false,
         createdAt: "2023-01-01T00:00:00Z",
         updatedAt: "2023-01-01T00:00:00Z",
@@ -70,7 +72,7 @@ describe("GitHubProjectRepository", () => {
 
       mockOctokit.graphql
         // Owner login -> node ID
-        .mockResolvedValueOnce({ user: { id: OWNER_NODE_ID } })
+        .mockResolvedValueOnce({ repositoryOwner: { id: OWNER_NODE_ID } })
         // Repo name -> node ID
         .mockResolvedValueOnce({ repository: { id: REPO_NODE_ID } })
         // Create mutation
@@ -96,8 +98,8 @@ describe("GitHubProjectRepository", () => {
         title: mockUpdateResponse.title,
         description: mockUpdateResponse.shortDescription,
         owner: config.owner,
-        number: parseInt(mockUpdateResponse.id.split("_").pop() || "0", 10),
-        url: `https://github.com/orgs/${config.owner}/projects/${parseInt(mockUpdateResponse.id.split("_").pop() || "0", 10)}`,
+        number: 7,
+        url: "https://github.com/orgs/test-owner/projects/7",
         status: ResourceStatus.ACTIVE,
         visibility: projectData.visibility,
         views: projectData.views,
@@ -110,7 +112,7 @@ describe("GitHubProjectRepository", () => {
       // Verify node-ID resolution happens before the mutation
       expect(mockOctokit.graphql).toHaveBeenNthCalledWith(
         1,
-        expect.stringContaining("query GetUserNodeId"),
+        expect.stringContaining("repositoryOwner(login: $login)"),
         expect.objectContaining({ login: config.owner })
       );
       expect(mockOctokit.graphql).toHaveBeenNthCalledWith(
@@ -173,13 +175,15 @@ describe("GitHubProjectRepository", () => {
         id: "PVT_kwDOLhQ7gc4AOEbH",
         title: projectData.title,
         shortDescription: null,
+        number: 7,
+        url: "https://github.com/orgs/test-owner/projects/7",
         closed: false,
         createdAt: "2023-01-01T00:00:00Z",
         updatedAt: "2023-01-01T00:00:00Z",
       };
 
       mockOctokit.graphql
-        .mockResolvedValueOnce({ user: { id: OWNER_NODE_ID } })
+        .mockResolvedValueOnce({ repositoryOwner: { id: OWNER_NODE_ID } })
         .mockResolvedValueOnce({ repository: { id: REPO_NODE_ID } })
         .mockResolvedValueOnce({
           createProjectV2: {
@@ -197,8 +201,8 @@ describe("GitHubProjectRepository", () => {
         title: mockCreateResponse.title,
         description: "", // Empty when no description provided
         owner: config.owner,
-        number: parseInt(mockCreateResponse.id.split("_").pop() || "0", 10),
-        url: `https://github.com/orgs/${config.owner}/projects/${parseInt(mockCreateResponse.id.split("_").pop() || "0", 10)}`,
+        number: 7,
+        url: "https://github.com/orgs/test-owner/projects/7",
         status: ResourceStatus.ACTIVE,
         visibility: projectData.visibility,
         views: projectData.views,
@@ -255,6 +259,8 @@ describe("GitHubProjectRepository", () => {
         id: "PVT_kwDOLhQ7gc4AOEbH",
         title: projectData.title,
         shortDescription: null,
+        number: 7,
+        url: "https://github.com/orgs/test-owner/projects/7",
         closed: false,
         createdAt: "2023-01-01T00:00:00Z",
         updatedAt: "2023-01-01T00:00:00Z",
@@ -262,6 +268,8 @@ describe("GitHubProjectRepository", () => {
 
       // Mock successful creation but failed description update
       mockOctokit.graphql
+        .mockResolvedValueOnce({ repositoryOwner: { id: OWNER_NODE_ID } })
+        .mockResolvedValueOnce({ repository: { id: REPO_NODE_ID } })
         .mockResolvedValueOnce({
           createProjectV2: {
             projectV2: mockCreateResponse,
@@ -274,6 +282,83 @@ describe("GitHubProjectRepository", () => {
     });
   });
 
+  it("returns GitHub-assigned option IDs when creating a select field", async () => {
+    const field = {
+      id: "PVTSSF_created",
+      name: "Priority",
+      dataType: "SINGLE_SELECT",
+      options: [{ id: "assigned-id", name: "High", color: "RED", description: "" }],
+    };
+    mockOctokit.graphql
+      .mockResolvedValueOnce({ createProjectV2Field: { projectV2Field: field } })
+      .mockResolvedValueOnce({
+        node: { fields: { nodes: [field], pageInfo: { hasNextPage: false, endCursor: null } } },
+      })
+      .mockResolvedValueOnce({ node: { field } });
+    const result = await repository.createField("PVT_example", {
+      name: field.name,
+      type: "single_select",
+      options: [{ ...field.options[0], id: "" }],
+    });
+    expect(result.options?.[0]?.id).toBe("assigned-id");
+  });
+
+  describe("owner and visibility", () => {
+    const projectPayload = {
+      id: "PVT_1",
+      title: "P",
+      shortDescription: null,
+      number: 3,
+      url: "https://github.com/orgs/acme/projects/3",
+      closed: false,
+      createdAt: "2023-01-01T00:00:00Z",
+      updatedAt: "2023-01-01T00:00:00Z",
+    };
+    const inputsOf = (needle: string) =>
+      (mockOctokit.graphql as unknown as ReturnType<typeof vi.fn>).mock.calls
+        .filter(([q]: unknown[]) => String(q).includes(needle))
+        .map(([, vars]: unknown[]) => (vars as { input: Record<string, unknown> }).input);
+
+    it("creates the project under an organization owner and makes it public", async () => {
+      (mockOctokit.graphql as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+        (query: string) => {
+          if (query.includes("user(login:")) throw new Error("NOT_FOUND");
+          if (query.includes("repositoryOwner(login:"))
+            return Promise.resolve({ repositoryOwner: { id: "O_acme" } });
+          if (query.includes("createProjectV2"))
+            return Promise.resolve({ createProjectV2: { projectV2: projectPayload } });
+          return Promise.resolve({ updateProjectV2: { projectV2: projectPayload } });
+        }
+      );
+
+      const created = await repository.create({
+        title: "P",
+        owner: "acme",
+        visibility: "public",
+      });
+
+      const [createInput] = inputsOf("createProjectV2(");
+      expect(createInput.ownerId).toBe("O_acme");
+      // The configured repo belongs to a different owner, so it is not linked.
+      expect(createInput.repositoryId).toBeUndefined();
+      expect(inputsOf("updateProjectV2(")[0]).toMatchObject({ projectId: "PVT_1", public: true });
+      expect(created.owner).toBe("acme");
+      expect(created.visibility).toBe("public");
+    });
+
+    it("update applies visibility through updateProjectV2 public", async () => {
+      (mockOctokit.graphql as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
+        updateProjectV2: { projectV2: projectPayload },
+      });
+      await repository.update("PVT_1", { visibility: "public" });
+      expect(inputsOf("updateProjectV2(")[0].public).toBe(true);
+      await repository.update("PVT_1", { visibility: "private" });
+      expect(inputsOf("updateProjectV2(")[1].public).toBe(false);
+      await repository.update("PVT_1", { title: "x" });
+      expect(inputsOf("updateProjectV2(")[2].public).toBeUndefined();
+    });
+  });
+
   describe("findById", () => {
     it("should find a project by id", async () => {
       // Arrange
@@ -282,6 +367,8 @@ describe("GitHubProjectRepository", () => {
         id: projectId,
         title: "Test Project",
         shortDescription: "Test Description",
+        number: 7,
+        url: "https://github.com/orgs/test-owner/projects/7",
         closed: false,
         createdAt: "2023-01-01T00:00:00Z",
         updatedAt: "2023-01-01T00:00:00Z",
@@ -301,8 +388,8 @@ describe("GitHubProjectRepository", () => {
         title: mockProjectResponse.title,
         description: mockProjectResponse.shortDescription || "",
         owner: config.owner,
-        number: parseInt(projectId.split("_").pop() || "0", 10),
-        url: `https://github.com/orgs/${config.owner}/projects/${parseInt(projectId.split("_").pop() || "0", 10)}`,
+        number: 7,
+        url: "https://github.com/orgs/test-owner/projects/7",
         status: ResourceStatus.ACTIVE,
         visibility: "private", // Default value when not provided
         views: [],
@@ -335,6 +422,8 @@ describe("GitHubProjectRepository", () => {
           id: "PVT_kwDOLhQ7gc4AOEbH",
           title: "Test Project",
           shortDescription: "Test Description",
+          number: 7,
+          url: "https://github.com/orgs/test-owner/projects/7",
           closed: false,
           createdAt: "2023-01-01T00:00:00Z",
           updatedAt: "2023-01-01T00:00:00Z",
@@ -356,6 +445,9 @@ describe("GitHubProjectRepository", () => {
       expect(result).toHaveLength(1);
       expect(result[0].id).toBe(mockProjects[0].id);
       expect(result[0].title).toBe(mockProjects[0].title);
+      // number/url must come from GitHub, not be derived from the opaque node id (that yielded NaN)
+      expect(result[0].number).toBe(7);
+      expect(result[0].url).toBe("https://github.com/orgs/test-owner/projects/7");
     });
 
     it("should filter projects by status", async () => {
@@ -421,6 +513,70 @@ describe("GitHubProjectRepository", () => {
           },
         })
       );
+    });
+  });
+  describe("findPage", () => {
+    const edge = (n: number, closed: boolean) => ({
+      cursor: `cur-${n}`,
+      node: {
+        id: `PVT_${n}`,
+        title: `Project ${n}`,
+        shortDescription: null,
+        number: n,
+        url: `https://github.com/users/test-owner/projects/${n}`,
+        closed,
+        createdAt: "2023-01-01T00:00:00Z",
+        updatedAt: "2023-01-01T00:00:00Z",
+      },
+    });
+    const connection = (
+      edges: ReturnType<typeof edge>[],
+      hasNextPage: boolean,
+      endCursor: string | null
+    ) => ({
+      repository: {
+        projectsV2: { totalCount: 5, pageInfo: { hasNextPage, endCursor }, edges },
+      },
+    });
+
+    it("fills a page with projects of the requested state and resumes right after the last one it returned", async () => {
+      // GitHub page 1: closed, open, closed, open, open  (limit 2 open => stops at project 4)
+      mockOctokit.graphql.mockResolvedValueOnce(
+        connection(
+          [edge(1, true), edge(2, false), edge(3, true), edge(4, false), edge(5, false)],
+          true,
+          "cur-5"
+        )
+      );
+
+      const page = await repository.findPage({ state: "active", limit: 2 });
+
+      expect(page.nodes.map((p) => p.number)).toEqual([2, 4]);
+      // the cursor is after project 4, not after project 5: project 5 is on the next page
+      expect(page.pageInfo).toEqual({ hasNextPage: true, endCursor: "cur-4" });
+    });
+
+    it("keeps scanning GitHub pages until the page is full or the projects run out", async () => {
+      mockOctokit.graphql
+        .mockResolvedValueOnce(connection([edge(1, true), edge(2, true)], true, "cur-2"))
+        .mockResolvedValueOnce(connection([edge(3, false)], false, "cur-3"));
+
+      const page = await repository.findPage({ state: "active", limit: 5 });
+
+      expect(page.nodes.map((p) => p.number)).toEqual([3]);
+      expect(page.pageInfo.hasNextPage).toBe(false);
+      expect(mockOctokit.graphql.mock.calls[1][1]).toMatchObject({ after: "cur-2" });
+    });
+
+    it("returns closed projects when asked for them", async () => {
+      mockOctokit.graphql.mockResolvedValueOnce(
+        connection([edge(1, true), edge(2, false)], false, "cur-2")
+      );
+
+      const page = await repository.findPage({ state: "closed", limit: 10 });
+
+      expect(page.nodes.map((p) => p.number)).toEqual([1]);
+      expect(page.nodes[0].status).toBe(ResourceStatus.CLOSED);
     });
   });
 });

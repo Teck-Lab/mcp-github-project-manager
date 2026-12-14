@@ -1,106 +1,373 @@
 import type { Agent } from "../../domain/agent-orchestration-types.js";
-import { AGENT_REGISTRY_LABEL } from "../../domain/agent-orchestration-types.js";
+import {
+  AGENT_REGISTRY_BRANCH,
+  AGENT_REGISTRY_FILE,
+  AgentSchema,
+} from "../../domain/agent-orchestration-types.js";
 import type { GitHubRepositoryFactory } from "../github/GitHubRepositoryFactory.js";
+import {
+  type ClaimAcquisition,
+  type IssueClaim,
+  IssueClaimStore,
+  issueClaimsFileOptions,
+} from "./IssueClaimStore.js";
+import { LegacyAgentRegistry } from "./LegacyAgentRegistry.js";
+import { RegistryBranchFile, type RegistryBranchFileOptions } from "./RegistryBranchFile.js";
+import { registryReadGuard, writtenSha } from "./RegistryReadGuard.js";
+
+const AgentRegistrySchema = AgentSchema.array();
+
+/** Human-readable location of the registry, used in every message. */
+const REGISTRY_LOCATION = `${AGENT_REGISTRY_BRANCH}:${AGENT_REGISTRY_FILE}`;
+
+/** A registry read: the agents and the blob sha the next write must present. */
+interface RegistryState {
+  agents: Agent[];
+  sha: string;
+}
+
+export interface AgentStoreOptions {
+  /** Write attempts before a contended registry write throws. */
+  maxWriteAttempts?: number;
+  /** Wait between attempts; tests inject an instant one. */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/** A rule/protection rejection looks like a conflict (409) but never resolves by retrying. */
+const RULE_REJECTION =
+  /rule violation|protected branch|branch protection|ruleset|GH006|GH013|required status|required review/i;
+
+function httpStatus(error: unknown): number | undefined {
+  if (typeof error === "object" && error !== null && "status" in error) {
+    const { status } = error;
+    return typeof status === "number" ? status : undefined;
+  }
+  return undefined;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** The agent addressed by an update is not (or no longer) registered. */
+export class AgentNotFoundError extends Error {
+  readonly agentId: string;
+
+  constructor(agentId: string) {
+    super(`Agent not found: ${agentId}`);
+    this.name = "AgentNotFoundError";
+    this.agentId = agentId;
+  }
+}
+
+/** A create-only registration collided with an existing agent id. */
+export class AgentAlreadyExistsError extends Error {
+  readonly agentId: string;
+
+  constructor(agentId: string) {
+    super(`Agent already registered: ${agentId}`);
+    this.name = "AgentAlreadyExistsError";
+    this.agentId = agentId;
+  }
+}
 
 /**
- * GitHub issue-backed agent registry.
+ * GitHub-backed agent registry.
  *
- * Uses a pinned issue (label: `agent-registry`) to store the agent list
- * as JSON in the issue body. One registry issue per repository.
+ * ## Storage
+ *
+ * The registry is the file `registry.json` on the orphan branch
+ * `agent-registry`, written through the GitHub Contents API. Unlike an issue
+ * body, `PUT /contents` is a compare-and-swap: the request carries the blob
+ * sha that was read, and GitHub rejects it (409) if the file changed since.
+ * There is therefore no write-then-verify window in which two writers can both
+ * succeed and one silently disappears.
  *
  * ## Concurrency
  *
- * The registry is a single JSON blob; concurrent writers (e.g. parallel
- * heartbeats from multiple agents) could otherwise clobber each other's
- * updates. All mutations go through {@link mutateAgents}, which performs
- * read-modify-write with an optimistic verify-and-merge retry: after each
- * write we re-read the issue and, if another writer landed in between,
- * re-apply our mutation on top of the fresh state (up to a bounded number
- * of attempts). This converges on the last-writer-wins body while never
- * silently dropping a registered agent.
+ * All mutations go through {@link mutateAgents}: read the file and its sha,
+ * apply the mutator, write with that sha. On a sha conflict the mutator is
+ * re-applied to the FRESH list (so a concurrent writer's changes are kept) and
+ * the write retried with jittered backoff, a bounded number of times;
+ * exhaustion throws. A mutator that changes nothing writes nothing.
+ *
+ * Verified live against the GitHub API (the evidence behind the design):
+ * - 8 parallel `PUT`s presenting the same sha: exactly one 200 and a 409 for
+ *   every other request that reached GitHub
+ *   (`is at <sha> but expected <sha>` for a racing commit, `does not match`
+ *   for a stale blob sha);
+ * - `getContent(ref=branch)` immediately after a write returned the written
+ *   sha in 25 of 25 write-then-read cycles, and `git.getRef` returned the new
+ *   commit in 25 of 25 — so reading by branch name is read-your-writes and no
+ *   resolve-the-commit-first dance is needed.
+ *
+ * ## Bootstrap and migration
+ *
+ * The first access creates the branch (blob, tree, parentless commit, then
+ * `createRef`) and imports any legacy registry issue. `createRef` is the
+ * arbiter: when two processes race, one gets 201 and the other 422
+ * "Reference already exists", re-reads, and carries on with the winner's
+ * content. Only the winner rewrites the legacy issue to a pointer.
  */
 export class AgentStore {
   private readonly factory: GitHubRepositoryFactory;
+  private readonly legacy: LegacyAgentRegistry;
+  private readonly maxWriteAttempts: number;
+  private readonly sleep: (ms: number) => Promise<void>;
 
-  /** Max read-modify-write retries when concurrent writers are detected. */
-  private static readonly MAX_MERGE_ATTEMPTS = 3;
+  /**
+   * Each lost attempt means another writer committed, so N writers that all
+   * start together need up to N attempts for the last one. 50 outlasts any
+   * realistic burst of concurrent agents; exhaustion still throws.
+   */
+  private static readonly DEFAULT_WRITE_ATTEMPTS = 50;
 
-  constructor(factory: GitHubRepositoryFactory) {
+  /** Backoff window: attempt n waits a random time in [0, min(cap, base * 2^n)]. */
+  private static readonly BACKOFF_BASE_MS = 50;
+  private static readonly BACKOFF_CAP_MS = 2_000;
+
+  constructor(factory: GitHubRepositoryFactory, options: AgentStoreOptions = {}) {
     this.factory = factory;
+    this.legacy = new LegacyAgentRegistry(factory);
+    this.maxWriteAttempts = options.maxWriteAttempts ?? AgentStore.DEFAULT_WRITE_ATTEMPTS;
+    this.sleep =
+      options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  }
+
+  private static validateAgentRecords(value: unknown, source: string): Agent[] {
+    const result = AgentRegistrySchema.safeParse(value);
+    if (!result.success) {
+      const details = result.error.issues
+        .map((issue) => {
+          const path = issue.path.length > 0 ? `${issue.path.join(".")}: ` : "";
+          return `${path}${issue.message}`;
+        })
+        .join("; ");
+      throw new Error(`${source} contains invalid agent records: ${details}`);
+    }
+
+    return result.data;
+  }
+
+  private static parseRegistry(text: string): Agent[] {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (error) {
+      throw new Error(
+        `Agent registry ${REGISTRY_LOCATION} contains malformed JSON: ${errorMessage(error)}`
+      );
+    }
+    return AgentStore.validateAgentRecords(parsed, `Agent registry ${REGISTRY_LOCATION}`);
+  }
+
+  private static serialize(agents: Agent[]): string {
+    return JSON.stringify(agents, null, 2);
   }
 
   /**
-   * Read-only probe: does an agent registry issue exist in this repo?
+   * Read-only probe: does an agent registry exist in this repo?
    *
-   * Unlike {@link listAgents} / {@link getRegistryIssue} — which bootstrap the
-   * registry by creating the issue + label on first use — this never writes.
-   * Background sweeps (e.g. the auto-reclaim scheduler) call this first so a
-   * repo that never uses the agent layer is not mutated behind the user's back.
+   * True when the registry branch exists or a legacy registry issue is still
+   * waiting to be migrated. Unlike {@link listAgents} this never writes:
+   * background sweeps (e.g. the auto-reclaim scheduler) call it first so a repo
+   * that never uses the agent layer is not mutated behind the user's back.
    */
   async registryExists(): Promise<boolean> {
     const octokit = this.factory.getOctokit();
     const config = this.factory.getConfig();
 
-    const { data: issues } = await octokit.rest.issues.listForRepo({
-      owner: config.owner,
-      repo: config.repo,
-      labels: AGENT_REGISTRY_LABEL,
-      state: "open",
-      per_page: 1,
-    });
+    try {
+      await octokit.rest.git.getRef({
+        owner: config.owner,
+        repo: config.repo,
+        ref: `heads/${AGENT_REGISTRY_BRANCH}`,
+      });
+      return true;
+    } catch (error) {
+      const status = httpStatus(error);
+      const emptyRepository = status === 409 && /empty/i.test(errorMessage(error));
+      if (status !== 404 && !emptyRepository) throw error;
+    }
 
-    return issues.length > 0;
+    return this.legacy.exists();
   }
 
-  /** Find or create the registry issue. */
-  private async getRegistryIssue(): Promise<{ number: number; body: string }> {
+  /**
+   * Read the registry file and its sha; `null` when the branch or the file
+   * does not exist yet.
+   *
+   * Reading by branch name is strongly consistent here (see the class
+   * comment), so a registration is visible to the very next read from any
+   * process.
+   */
+  private async fetchRegistry(): Promise<RegistryState | null> {
     const octokit = this.factory.getOctokit();
     const config = this.factory.getConfig();
 
-    const { data: issues } = await octokit.rest.issues.listForRepo({
-      owner: config.owner,
-      repo: config.repo,
-      labels: AGENT_REGISTRY_LABEL,
-      state: "open",
-      per_page: 1,
-    });
-
-    if (issues.length > 0) {
-      return { number: issues[0].number, body: issues[0].body || "[]" };
-    }
-
-    // Ensure the label exists before creating the issue
+    let data: Awaited<ReturnType<typeof octokit.rest.repos.getContent>>["data"];
     try {
-      await octokit.rest.issues.createLabel({
+      ({ data } = await octokit.rest.repos.getContent({
         owner: config.owner,
         repo: config.repo,
-        name: AGENT_REGISTRY_LABEL,
-        color: "6f42c1",
-        description: "Agent orchestration registry",
-      });
-    } catch {
-      /* label may already exist */
+        path: AGENT_REGISTRY_FILE,
+        ref: AGENT_REGISTRY_BRANCH,
+      }));
+    } catch (error) {
+      const status = httpStatus(error);
+      const emptyRepository = status === 409 && /empty/i.test(errorMessage(error));
+      if (status === 404 || emptyRepository) return this.pinnedRegistry(undefined) ?? null;
+      throw error;
     }
 
-    const { data: issue } = await octokit.rest.issues.create({
-      owner: config.owner,
-      repo: config.repo,
-      title: "Agent Registry",
-      body: "[]",
-      labels: [AGENT_REGISTRY_LABEL],
-    });
+    if (Array.isArray(data) || data.type !== "file") {
+      throw new Error(`${REGISTRY_LOCATION} is not a file; the agent registry cannot be read.`);
+    }
+    const pinned = this.pinnedRegistry(data.sha);
+    if (pinned) return pinned;
 
-    return { number: issue.number, body: "[]" };
+    // Above 1 MB the Contents API omits the body (`encoding` is "none"); the Git
+    // Blobs API serves it (up to 100 MB). The Contents sha is the blob sha, so
+    // it stays the compare-and-swap token for writes.
+    const base64 =
+      data.encoding === "base64" ? data.content : await this.fetchBlobContent(data.sha, data.size);
+
+    return {
+      agents: AgentStore.parseRegistry(Buffer.from(base64, "base64").toString("utf8")),
+      sha: data.sha,
+    };
+  }
+
+  /** Our own last write when GitHub served the version we overwrote (read-your-writes). */
+  private pinnedRegistry(readSha: string | undefined): RegistryState | null {
+    const pinned = registryReadGuard(this.factory).resolve(AGENT_REGISTRY_FILE, readSha);
+    return pinned ? { agents: AgentStore.parseRegistry(pinned.text), sha: pinned.sha } : null;
+  }
+
+  /** Base64 body of a registry blob too large for the Contents API to inline. */
+  private async fetchBlobContent(sha: string, size: number): Promise<string> {
+    const octokit = this.factory.getOctokit();
+    const { owner, repo } = this.factory.getConfig();
+
+    const { data: blob } = await octokit.rest.git.getBlob({ owner, repo, file_sha: sha });
+    if (blob.encoding !== "base64") {
+      throw new Error(
+        `${REGISTRY_LOCATION} is ${size} bytes and the Git Blobs API returned it as "${blob.encoding}"; the agent registry cannot be read.`
+      );
+    }
+    return blob.content;
+  }
+
+  /** Read the registry, creating (and migrating into) the branch on first use. */
+  private async readRegistry(): Promise<RegistryState> {
+    const current = await this.fetchRegistry();
+    if (current) return current;
+
+    const { agents, imported } = this.legacy.load(await this.legacy.discover(true));
+    const created = await this.createBranch(agents);
+    if (created) await this.legacy.retire(imported);
+
+    const state = await this.fetchRegistry();
+    if (!state) {
+      throw new Error(
+        `Branch ${AGENT_REGISTRY_BRANCH} exists but has no ${AGENT_REGISTRY_FILE}; the agent registry cannot be read. Restore the file or delete the branch.`
+      );
+    }
+    return state;
+  }
+
+  /**
+   * Create the registry branch as a parentless commit holding `agents`.
+   *
+   * @returns `true` when this call created it, `false` when another process
+   *   did (`createRef` answers 422 "Reference already exists"): the caller
+   *   then re-reads the winner's content.
+   */
+  private async createBranch(agents: Agent[]): Promise<boolean> {
+    const octokit = this.factory.getOctokit();
+    const { owner, repo } = this.factory.getConfig();
+
+    try {
+      const blob = await octokit.rest.git.createBlob({
+        owner,
+        repo,
+        content: AgentStore.serialize(agents),
+        encoding: "utf-8",
+      });
+      const tree = await octokit.rest.git.createTree({
+        owner,
+        repo,
+        tree: [{ path: AGENT_REGISTRY_FILE, mode: "100644", type: "blob", sha: blob.data.sha }],
+      });
+      const commit = await octokit.rest.git.createCommit({
+        owner,
+        repo,
+        message: "Initialise agent registry",
+        tree: tree.data.sha,
+        parents: [],
+      });
+      await octokit.rest.git.createRef({
+        owner,
+        repo,
+        ref: `refs/heads/${AGENT_REGISTRY_BRANCH}`,
+        sha: commit.data.sha,
+      });
+      return true;
+    } catch (error) {
+      if (httpStatus(error) === 422 && /already exists/i.test(errorMessage(error))) return false;
+      throw AgentStore.writeFailure(error, `create the ${AGENT_REGISTRY_BRANCH} branch`);
+    }
+  }
+
+  /**
+   * Turn a rejected registry write into an error that says what to fix.
+   *
+   * A missing `contents: write` permission and a branch ruleset/protection
+   * rejecting the write both look like opaque 403/404/409 responses.
+   */
+  private static writeFailure(error: unknown, action: string): Error {
+    const status = httpStatus(error);
+    const message = errorMessage(error);
+
+    if (status === 409 && /empty/i.test(message)) {
+      return new Error(
+        `Cannot ${action}: the repository has no commits yet. Make an initial commit on the default branch first; ` +
+          `creating the registry through the Contents API on an empty repository would turn the ${AGENT_REGISTRY_BRANCH} branch into the default branch.`,
+        { cause: error }
+      );
+    }
+
+    if (status === 403 || status === 404 || RULE_REJECTION.test(message)) {
+      return new Error(
+        `Cannot ${action} for the agent registry (${REGISTRY_LOCATION}): GitHub answered ${status ?? "an error"} "${message}". ` +
+          `The token needs the "contents: write" permission on this repository (fine-grained token: Repository permissions → Contents: Read and write; classic token: the repo scope), ` +
+          `and no branch ruleset or branch protection may block writes to the ${AGENT_REGISTRY_BRANCH} branch.`,
+        { cause: error }
+      );
+    }
+
+    return error instanceof Error ? error : new Error(message);
+  }
+
+  /**
+   * A JSON document next to `registry.json` on the registry branch, written
+   * with the same sha compare-and-swap. Durable decision state other than the
+   * agent records (unpaid budget debits, ...) lives in such files; the branch is
+   * bootstrapped through this store when it does not exist yet.
+   */
+  branchFile<T>(
+    options: Omit<RegistryBranchFileOptions<T>, "ensureBranch">
+  ): RegistryBranchFile<T> {
+    return new RegistryBranchFile(this.factory, {
+      ...options,
+      sleep: options.sleep ?? this.sleep,
+      ensureBranch: () => this.readRegistry(),
+    });
   }
 
   /** Read all agents from the registry. */
   async listAgents(): Promise<Agent[]> {
-    const { body } = await this.getRegistryIssue();
-    try {
-      return JSON.parse(body) as Agent[];
-    } catch {
-      return [];
-    }
+    return (await this.readRegistry()).agents;
   }
 
   /** Get a single agent by ID. */
@@ -109,31 +376,85 @@ export class AgentStore {
     return agents.find((a) => a.id === agentId);
   }
 
-  /** Save the full agent list back to the registry issue. */
-  async saveAgents(agents: Agent[]): Promise<void> {
-    const { number } = await this.getRegistryIssue();
-    const octokit = this.factory.getOctokit();
-    const config = this.factory.getConfig();
+  private issueClaims?: IssueClaimStore;
 
-    await octokit.rest.issues.update({
-      owner: config.owner,
-      repo: config.repo,
-      issue_number: number,
-      body: JSON.stringify(agents, null, 2),
+  private claimStore(): IssueClaimStore {
+    this.issueClaims ??= new IssueClaimStore(
+      this.branchFile({ ...issueClaimsFileOptions, maxWriteAttempts: this.maxWriteAttempts })
+    );
+    return this.issueClaims;
+  }
+
+  /** Every issue-level claim: the registry's record of who holds which issue. */
+  async listIssueClaims(): Promise<IssueClaim[]> {
+    return this.claimStore().list();
+  }
+
+  /** The claim on one issue, if any. */
+  async getIssueClaim(issueNumber: number): Promise<IssueClaim | undefined> {
+    return this.claimStore().get(issueNumber);
+  }
+
+  /**
+   * Take an issue for an agent, arbitrated by the registry's compare-and-swap:
+   * of several concurrent callers exactly one is `acquired`, the rest get the
+   * holder back. Idempotent for the holder.
+   */
+  async acquireIssueClaim(claim: IssueClaim): Promise<ClaimAcquisition> {
+    return this.claimStore().acquire(claim);
+  }
+
+  /**
+   * Drop an issue claim; with `holders`, only when one of them holds it.
+   * @returns the claim that was dropped, or `undefined` when none was.
+   */
+  async releaseIssueClaim(
+    issueNumber: number,
+    holders?: readonly string[]
+  ): Promise<IssueClaim | undefined> {
+    return this.claimStore().release(issueNumber, holders);
+  }
+
+  /**
+   * Add a new agent. Create-only: an existing `id` is never replaced.
+   *
+   * @throws {AgentAlreadyExistsError} when an agent with this id is registered.
+   */
+  async createAgent(agent: Agent): Promise<void> {
+    await this.mutateAgents((agents) => {
+      if (agents.some((a) => a.id === agent.id)) {
+        throw new AgentAlreadyExistsError(agent.id);
+      }
+      agents.push(agent);
+      return agents;
     });
   }
 
-  /** Add or update an agent (matched by `id`). */
-  async upsertAgent(agent: Agent): Promise<void> {
+  /**
+   * Change one agent, field-level.
+   *
+   * `mutator` receives the agent exactly as stored at the moment of EACH write
+   * attempt — on a lost compare-and-swap it is re-run on the winner's record —
+   * so it must derive its result from its argument only: counters are applied
+   * as deltas (`used += n`), never copied from an earlier snapshot, and an
+   * unrelated field another writer changed in the meantime is preserved. A
+   * mutator that returns the record unchanged writes nothing.
+   *
+   * @returns the agent as committed (or as found, when the mutator changed nothing).
+   * @throws {AgentNotFoundError} when the agent is not registered (any more).
+   */
+  async updateAgent(agentId: string, mutator: (fresh: Agent) => Agent): Promise<Agent> {
+    let result: Agent | undefined;
     await this.mutateAgents((agents) => {
-      const idx = agents.findIndex((a) => a.id === agent.id);
-      if (idx >= 0) {
-        agents[idx] = agent;
-      } else {
-        agents.push(agent);
-      }
+      const idx = agents.findIndex((a) => a.id === agentId);
+      const current = agents[idx];
+      if (!current) throw new AgentNotFoundError(agentId);
+      result = mutator(structuredClone(current));
+      agents[idx] = result;
       return agents;
     });
+    if (!result) throw new AgentNotFoundError(agentId);
+    return result;
   }
 
   /** Remove an agent by ID. Returns `true` if found and removed. */
@@ -151,6 +472,9 @@ export class AgentStore {
   async removeAgentCascade(agentId: string): Promise<number> {
     let removedCount = 0;
     await this.mutateAgents((agents) => {
+      removedCount = 0;
+      if (!agents.some((a) => a.id === agentId)) return agents;
+
       const toRemove = new Set([agentId]);
       let found = true;
       while (found) {
@@ -162,8 +486,12 @@ export class AgentStore {
           }
         }
       }
-      removedCount = toRemove.size;
-      return agents.filter((a) => !toRemove.has(a.id));
+
+      return agents.filter((a) => {
+        if (!toRemove.has(a.id)) return true;
+        removedCount++;
+        return false;
+      });
     });
     return removedCount;
   }
@@ -175,45 +503,71 @@ export class AgentStore {
   }
 
   /**
-   * Apply a mutation to the agent registry with optimistic concurrency.
+   * Apply a mutation to the registry with compare-and-swap.
    *
-   * Reads the current list, applies `mutator`, writes it back, then re-reads.
-   * If the written body no longer matches what we wrote (a concurrent writer
-   * landed after us), re-applies the mutation on the fresh list and retries,
-   * up to MAX_MERGE_ATTEMPTS.
+   * `mutator` receives a private copy of the current list and returns the new
+   * one; it may be called more than once (once per attempt), each time on the
+   * freshest list, so it must derive its result from its argument only. When
+   * it returns an identical list nothing is written.
+   *
+   * Throws when {@link AgentStoreOptions.maxWriteAttempts} writes in a row lose
+   * the compare-and-swap, or when GitHub rejects the write outright.
    */
   private async mutateAgents(mutator: (agents: Agent[]) => Agent[]): Promise<void> {
-    for (let attempt = 0; attempt < AgentStore.MAX_MERGE_ATTEMPTS; attempt++) {
-      const agents = await this.listAgents();
-      const next = mutator(agents);
-      const body = JSON.stringify(next, null, 2);
-      await this.saveAgentsBody(body);
+    let state = await this.readRegistry();
 
-      // Verify no concurrent writer overwrote our update; if so, merge again.
-      const recheck = await this.listAgents();
-      const recheckBody = JSON.stringify(recheck, null, 2);
-      if (recheckBody === body) return;
+    for (let attempt = 0; attempt < this.maxWriteAttempts; attempt++) {
+      const next = mutator(structuredClone(state.agents));
+      if (AgentStore.serialize(next) === AgentStore.serialize(state.agents)) return;
+
+      if (await this.writeRegistry(next, state.sha)) return;
+
+      if (attempt + 1 < this.maxWriteAttempts) {
+        await this.sleep(
+          Math.random() *
+            Math.min(AgentStore.BACKOFF_CAP_MS, AgentStore.BACKOFF_BASE_MS * 2 ** attempt)
+        );
+        state = await this.readRegistry();
+      }
     }
 
-    // Give up after bounded attempts. This is a last-writer-wins race; the
-    // registry remains consistent but our update may be lost. Warn loudly.
-    process.stderr.write(
-      "[AgentStore] Concurrent registry writes detected — merge attempts exhausted; " +
-        "some updates may have been lost. Retry the operation.\n"
+    throw new Error(
+      `Could not update the agent registry (${REGISTRY_LOCATION}): ${this.maxWriteAttempts} writes in a row lost the compare-and-swap to concurrent writers. The registry is intact; retry the operation.`
     );
   }
 
-  /** Write a raw JSON body to the registry issue (used by mutateAgents). */
-  private async saveAgentsBody(body: string): Promise<void> {
-    const { number } = await this.getRegistryIssue();
+  /**
+   * Commit `agents` to the registry file, presenting `sha` as the version it
+   * replaces.
+   *
+   * @returns `true` when committed, `false` when `sha` is stale (another
+   *   writer committed first) so the caller re-reads and re-applies.
+   */
+  private async writeRegistry(agents: Agent[], sha: string): Promise<boolean> {
     const octokit = this.factory.getOctokit();
-    const config = this.factory.getConfig();
+    const { owner, repo } = this.factory.getConfig();
 
-    await octokit.rest.issues.update({
-      owner: config.owner,
-      repo: config.repo,
-      issue_number: number,
-      body,
-    });
+    try {
+      const text = AgentStore.serialize(agents);
+      const response = await octokit.rest.repos.createOrUpdateFileContents({
+        owner,
+        repo,
+        path: AGENT_REGISTRY_FILE,
+        branch: AGENT_REGISTRY_BRANCH,
+        message: "Update agent registry",
+        content: Buffer.from(text, "utf8").toString("base64"),
+        sha,
+      });
+      const newSha = writtenSha(response);
+      if (newSha)
+        registryReadGuard(this.factory).recordWrite(AGENT_REGISTRY_FILE, sha, {
+          sha: newSha,
+          text,
+        });
+      return true;
+    } catch (error) {
+      if (httpStatus(error) === 409 && !RULE_REJECTION.test(errorMessage(error))) return false;
+      throw AgentStore.writeFailure(error, `write to the ${AGENT_REGISTRY_BRANCH} branch`);
+    }
   }
 }

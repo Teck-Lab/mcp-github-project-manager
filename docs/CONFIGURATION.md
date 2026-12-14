@@ -10,10 +10,14 @@ The MCP GitHub Project Manager can be configured through:
 3. MCP client configuration (Claude, Cursor, VS Code, etc.)
 4. Command-line arguments
 
-Configuration sources are applied in this order of precedence:
-1. Command-line arguments (highest priority)
-2. Environment variables
-3. `.env` file (lowest priority)
+Configuration sources are applied in this order of precedence (highest first):
+1. Command-line arguments (`--token`, `--owner`, `--repo`)
+2. File-mounted secrets (`SECRETS_DIR/<NAME>`)
+3. Environment variables (including anything loaded from a `.env` file)
+
+> Startup validation runs against the **resolved** configuration, not raw
+> `process.env`. A token supplied only by file or CLI flag still satisfies the
+> required-field check.
 
 ---
 
@@ -21,15 +25,117 @@ Configuration sources are applied in this order of precedence:
 
 ### GitHub Configuration
 
-These variables are **required** for the MCP server to function:
+Only the repository coordinates are required. **`GITHUB_TOKEN` is no longer
+required** — App-only, OAuth-only and `gh`-only setups boot fine.
 
 | Variable | Description | Example |
 |----------|-------------|---------|
-| `GITHUB_TOKEN` | GitHub personal access token | `ghp_xxxxxxxxxxxxxxxxxxxx` |
 | `GITHUB_OWNER` | GitHub username or organization | `your-username` |
 | `GITHUB_REPO` | Repository name | `my-project` |
+| `GITHUB_REPO_ALLOWLIST` | Optional. Comma-separated `owner/repo` or `owner/*` entries for additional repositories a call may target via `repo`. Unset = only `GITHUB_OWNER/GITHUB_REPO`. A repository outside the list is rejected before any request is made. | `acme/api,acme/*` |
 
-#### GITHUB_TOKEN
+#### GitHub Credential Chain
+
+Credentials are resolved per tool call; the first hit wins:
+
+1. **GitHub App installation** — `GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY` + `GITHUB_APP_INSTALLATION_ID` (partial configuration stops authentication)
+2. `--token` CLI flag
+3. `$SECRETS_DIR/GITHUB_TOKEN` file (when `SECRETS_DIR` is set)
+4. `GITHUB_TOKEN` environment variable
+5. Stored OAuth token from `mcp-github-project-manager auth login` (see [OAuth device flow](#oauth-device-flow-auth-login))
+6. `gh auth token` — a working `gh` CLI login means **no configuration at all** (see [GitHub CLI tier](#github-cli-tier-gh))
+
+If nothing resolves, startup fails fast and lists all methods. The `gh`
+fallback can be disabled with `GH_CLI_TOKEN_FALLBACK=false`; it is also off
+under `NODE_ENV=test`, so tests never shell out.
+
+Static tokens are rotation-aware: a `SECRETS_DIR` file or env token rewritten
+while the server runs is used on the next request (only the tier that won is
+re-read). The `--token` flag is constant for the process. The `gh` token is
+cached for 60 s and re-read when GitHub answers `401` (see below).
+
+With `--verbose` the banner prints `auth: <mode> (<source>)` and never token
+characters. Modes: `app-installation`, `token`, `oauth-user`. Sources:
+`github-app`, `cli-flag`, `secrets-dir`, `env`, `oauth-store`, `gh-cli`, `test`.
+The `github://config` MCP resource reports `auth: {configured, mode, source}`.
+
+#### GitHub CLI tier (`gh`)
+
+The server runs `gh auth token --hostname github.com` (argument array, 5 s
+timeout, stderr discarded) — no OAuth app or token configuration needed.
+
+- **Freshness:** the result is cached for 60 s, so `gh auth refresh`, `gh auth switch` or a re-login is picked up without restarting. When GitHub answers `401` for a gh-sourced credential the token is re-read at once and the request retried **once**, only if the token changed. A failed read (gh missing / logged out) is retried on the next 60 s window rather than cached forever.
+- **Account:** gh's active account by default. Set `GH_CLI_USER=<login>` (also honoured from `SECRETS_DIR`) to pass `--user <login>` and pin a specific account. Only `github.com` is supported (no GitHub Enterprise Server).
+- **Scopes:** full functionality needs `repo` and `project`; `read:org` is recommended for organization projects. gh's default login grants only `repo, read:org, gist`, so `project` is usually missing. The token is still used, but the server logs one startup warning naming the account and the fix, and GitHub errors caused by a missing scope get the same hint appended on gh-sourced credentials:
+
+  ```bash
+  gh auth refresh -h github.com -s project
+  ```
+
+  `gh auth refresh` only acts on gh's *active* account; with `GH_CLI_USER` pinning an inactive account the hint is `gh auth switch -h github.com -u <login> && gh auth refresh -h github.com -s project`. Fine-grained tokens do not report scopes, so no warning is given for them.
+- **`mcp-github-project-manager auth login --gh`:** zero-registration setup. Errors with an install hint (exit `1`) if `gh` is missing; if gh is logged in it checks the scopes and runs `gh auth refresh -h github.com -s project,read:org` when any are missing; if not logged in it runs `gh auth login -h github.com -s repo,project,read:org --web`. gh runs interactively with its stdout redirected to our stderr; afterwards the account and scopes are re-read and printed, and you are told if a higher-priority credential (App, `--token`, `SECRETS_DIR`, `GITHUB_TOKEN`, stored OAuth login) would shadow gh and how to clear it. `--gh` cannot be combined with `--client-id` or `--scopes` (usage error, exit `2`). With `GH_CLI_USER` set to an account that is not gh's active one, the command stops and tells you to run `gh auth switch` first.
+- **`auth status`** adds a gh section: gh installed, account (and whether `GH_CLI_USER` pinned it), scopes, missing required/recommended scopes with the fix command, and the **effective credential** the server would use, noting when a higher tier shadows gh.
+
+#### GitHub App Authentication (tier 1)
+
+| Variable | Description |
+|----------|-------------|
+| `GITHUB_APP_ID` | App ID |
+| `GITHUB_APP_PRIVATE_KEY` | App private key (literal `\n` escapes are converted to newlines) |
+| `GITHUB_APP_INSTALLATION_ID` | Installation ID |
+
+Set `GITHUB_APP_REQUIRED=true` to require installation authentication even
+when all three values are absent. A partial App configuration always fails.
+
+#### OAuth device flow (`auth login`)
+
+Sign in with your own GitHub account — no PAT to create or paste.
+
+```bash
+export GITHUB_OAUTH_CLIENT_ID=<client id>
+mcp-github-project-manager auth login [--client-id <id>] [--scopes "<s>"] [-e <env-file>]
+mcp-github-project-manager auth login --gh        # no OAuth app: use the GitHub CLI
+mcp-github-project-manager auth status
+mcp-github-project-manager auth logout
+```
+
+**Setup:** create an OAuth App (Settings → Developer settings → OAuth Apps) or
+a GitHub App, enable **Device Flow**, and copy its Client ID.
+
+To walk through registering both app types, creating throwaway Projects v2 and logging in against them, run `scripts/wizards/oauth-live-verify.sh`.
+
+- `auth login` prints the verification URL and user code to **stderr**, polls at GitHub's interval (honouring `slow_down`), then saves the token and the `GET /user` login.
+- `auth status` prints to stdout: store path, mode, login, client id, scopes, token kind (non-expiring vs expiring + refresh), expiry and a permission check. It also prints the [GitHub CLI section](#github-cli-tier-gh). Exit code follows the **effective credential** (the server's exact precedence): `0` when any tier yields a usable credential (App, env/`SECRETS_DIR` token, a valid or refreshable stored login, or gh), `1` when none is found or the only candidate is unusable (e.g. an expired stored login with no refresh, unreadable store, insecure permissions), `2` on a usage error. A missing gh scope never changes it (an under-scoped token still exits `0`). It never prints a token.
+- `auth logout` revokes via `DELETE /applications/{client_id}/token` when `GITHUB_OAUTH_CLIENT_SECRET` is set; otherwise it prints the manual revocation URL `https://github.com/settings/connections/applications/<client_id>`. The local file is always deleted.
+- Exit codes: `0` ok, `1` failure, `2` usage error. Auth commands need no `GITHUB_TOKEN`/`GITHUB_OWNER`/`GITHUB_REPO`.
+- The `auth` subcommands live in `build/bin.js` (the package `bin`, `npm start`, Docker ENTRYPOINT). `node build/index.js` still starts the server but has no `auth` subcommands.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `GITHUB_OAUTH_CLIENT_ID` | _(unset)_ | **Required** for login and for using a stored token (a token stored for a different client id is ignored) |
+| `GITHUB_OAUTH_CLIENT_SECRET` | _(unset)_ | Optional; only used to revoke on logout. Device-flow refresh does not need it |
+| `GITHUB_OAUTH_SCOPES` | `repo project read:org` | Requested scopes (ignored by GitHub Apps, which use App permissions) |
+| `GITHUB_OAUTH_TOKEN_FILE` | `$XDG_CONFIG_HOME/mcp-github-project-manager/github-oauth.json` (fallback `~/.config/...`) | Token store location |
+
+These are resolved via `SECRETS_DIR` then environment.
+
+**Store security:** directory `0700`, file `0600`, atomic writes. A store file
+readable by group/other is **ignored** (`auth status` shows `INSECURE`; fix with
+`chmod 600` or log in again).
+
+**Client types (auto-detected):**
+
+- *OAuth App* → non-expiring token.
+- *GitHub App* (user-to-server, expiring tokens enabled) → 8 h access token plus a ~6-month single-use refresh token, refreshed lazily (single-flight), persisted back to the store; another process's rotation is picked up. Expired and unrefreshable → an error telling you to run `auth login`.
+
+> **Caveat [inference]:** GitHub's Projects API docs list only classic PATs and
+> installation tokens, so GitHub App *user* tokens may not reach user-owned
+> Projects v2. Use an OAuth App with the `project` scope for user-owned projects.
+
+References: [device flow](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow),
+[refreshing user access tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens).
+
+#### Personal access token (`GITHUB_TOKEN`) — one option
 
 A GitHub personal access token with the following scopes:
 
@@ -65,11 +171,11 @@ At least one AI API key is required for AI-powered features (PRD generation, tas
 | `GOOGLE_API_KEY` | Google | Gemini models |
 | `PERPLEXITY_API_KEY` | Perplexity | Research and analysis tasks |
 
-**Provider Priority:** The system uses automatic fallback if a provider is unavailable:
-1. Anthropic Claude (primary)
-2. OpenAI GPT (fallback)
-3. Google Gemini (secondary fallback)
-4. Perplexity (for research tasks)
+**Provider selection:** there is no hardcoded provider order and no default
+model. Each AI role (`main`, `research`, `fallback`, `prd`) is configured
+independently — see [Per-Role AI Provider Configuration](#per-role-ai-provider-configuration).
+A role with a key but no model is left unconfigured and the server warns rather
+than silently picking a model.
 
 ### AI Model Configuration
 
@@ -97,7 +203,7 @@ The pattern is `AI_<ROLE>_<SETTING>`, where `<ROLE>` is one of `MAIN`,
 
 | Variable | Description |
 |----------|-------------|
-| `AI_MAIN_PROVIDER` / `AI_RESEARCH_PROVIDER` / `AI_FALLBACK_PROVIDER` / `AI_PRD_PROVIDER` | Provider for this role: `anthropic`, `openai`, `google`, `perplexity`, or `openai-compatible` |
+| `AI_MAIN_PROVIDER` / `AI_RESEARCH_PROVIDER` / `AI_FALLBACK_PROVIDER` / `AI_PRD_PROVIDER` | Provider for this role: `anthropic`, `openai`, `google`, `google-vertex` (see [Gemini via Vertex AI](#gemini-via-vertex-ai-google-adc)), `perplexity`, or `openai-compatible` |
 | `AI_MAIN_API_KEY` / `AI_RESEARCH_API_KEY` / `AI_FALLBACK_API_KEY` / `AI_PRD_API_KEY` | API key for this role, overrides the global `*_API_KEY` |
 | `AI_MAIN_BASE_URL` / `AI_RESEARCH_BASE_URL` / `AI_FALLBACK_BASE_URL` / `AI_PRD_BASE_URL` | Custom endpoint for this role (required for `openai-compatible`) |
 | `AI_MAIN_MODEL` / `AI_RESEARCH_MODEL` / `AI_FALLBACK_MODEL` / `AI_PRD_MODEL` | Model name for this role |
@@ -149,6 +255,29 @@ ANTHROPIC_API_KEY=sk-ant-your-anthropic-key
 AI_MAIN_MODEL=claude-opus-5
 ```
 
+### Gemini via Vertex AI (Google ADC)
+
+Provider id `google-vertex` (set via `AI_<ROLE>_PROVIDER`, case-insensitive).
+Authentication uses Google Application Default Credentials — there is no key in
+this server's configuration.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `GOOGLE_VERTEX_PROJECT` | _(unset)_ | GCP project; setting it enables Vertex |
+| `GOOGLE_VERTEX_LOCATION` | `us-central1` | Vertex region |
+| `GOOGLE_APPLICATION_CREDENTIALS` | _(unset)_ | Standard ADC service-account key path (alternatives: `gcloud auth application-default login`, or metadata server / workload identity) |
+
+ADC is resolved lazily on the first request. **Precedence:** an explicit
+`AI_<ROLE>_PROVIDER` wins; otherwise `gemini-*` models use `google-vertex` when
+`GOOGLE_VERTEX_PROJECT` is set, else `google` (API key). If both are configured,
+Vertex wins. Forcing `google-vertex` without a project logs a warning naming
+`GOOGLE_VERTEX_PROJECT`/ADC and leaves the role's model unconfigured (no silent
+fallback). Caveat: if `GOOGLE_VERTEX_API_KEY` is set in the environment, the SDK
+uses Vertex express mode with that key instead of ADC. Usage is metered by the
+same budget middleware as other providers. Anthropic, OpenAI and Perplexity
+remain API-key only (no third-party OAuth).
+
+
 No per-role variables are required — every role that has no `AI_<ROLE>_*`
 overrides falls back to the global key and its model-prefix-detected provider.
 
@@ -181,6 +310,11 @@ overrides falls back to the global key and its model-prefix-detected provider.
 |----------|---------|-------------|
 | `AUTO_CREATE_PROJECT_FIELDS` | `true` | Auto-create project fields |
 | `AI_BATCH_SIZE` | `10` | Batch size for AI operations |
+| `AI_SESSION_TOKEN_LIMIT` | `0` | Per-operation (correlation id) token budget for AI task generation; `0` = unlimited. When exhausted, optional AI steps fall back instead of erroring. Distinct from the per-agent budget |
+| `AI_EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model for semantic duplicate detection |
+| `AI_EMBEDDING_API_KEY` | _(falls back to `OPENAI_API_KEY`)_ | Embedding key; resolved through the secret chain (`SECRETS_DIR`). With no key, embedding-based features are unavailable |
+| `AI_EMBEDDING_BASE_URL` | _(unset)_ | OpenAI-compatible endpoint for embeddings |
+| `AGENT_AI_CONTEXT` | _(enabled)_ | Set to `false` to skip AI enrichment in `agent_work get_task_context` (latency/cost opt-out); the GitHub-derived context is always returned |
 
 ### Server Configuration
 
@@ -189,22 +323,34 @@ overrides falls back to the global key and its model-prefix-detected provider.
 | `NODE_ENV` | `development` | Environment: `development`, `test`, `production` |
 | `LOG_LEVEL` | `info` | Logging level: `debug`, `info`, `warn`, `error` |
 | `LOG_FORMAT` | `text` | Log output format: `text` (human-readable) or `json` (structured JSON to stderr) |
+| `GH_CLI_TOKEN_FALLBACK` | `true` | Allow the `gh auth token` credential fallback. Automatically off under `NODE_ENV=test`. |
+| `GH_CLI_USER` | _(gh's active account)_ | Pin the gh account whose token is used (`gh auth token --user`). Honours `SECRETS_DIR`. |
 
 ### Tool Exposure
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MCP_TOOL_GROUPS` | `all` | Comma-separated list of group tags to expose to MCP clients. Set to `all` to expose all 16 tools. Available tags: `core`, `ai`, `agents`, `events`, `system`. `discover_tools` and `system` are always available regardless of this setting. |
+| `MCP_TOOL_GROUPS` | `all` | Comma-separated list of **group names** to expose to MCP clients. Set to `all` to expose all <!-- count:tools -->21<!-- /count --> tools. Valid group names: `core`, `ai`, `agents`, `events`, `system`. |
+
+> `MCP_TOOL_GROUPS` filters by **group name**, not by tool name. A tool name
+> (e.g. `manage_issues`) exposes **nothing** — only the group names below match.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MCP_TOOL_PRESET` | `all` | Role preset: `worker`, `reviewer`, `orchestrator`, `pm`, `exec` or `all`. Lists only that role's tools in `tools/list` (stdio, and the default of `/mcp` when a session sends no `?preset=`). Combines with `MCP_TOOL_GROUPS` by intersection; `discover_tools` is always listed. An unknown value stops startup, naming the valid presets. See [Tool presets](TOOLS.md#tool-presets). |
 
 **Available groups:**
 
 | Group | Tools included |
 |-------|---------------|
-| `core` | `manage_project`, `manage_issues`, `manage_prs`, `manage_milestones`, `manage_sprints`, `manage_labels`, `manage_automation`, `manage_iterations`, `manage_status_updates` |
+| `core` | `manage_project`, `manage_issues`, `manage_prs`, `manage_milestones`, `manage_sprints`, `manage_labels`, `manage_automation`, `manage_status_updates`, `manage_branches`, `manage_releases`, `manage_workflows`, `analytics` |
 | `ai` | `ai_generate`, `ai_analyze`, `ai_plan` |
 | `agents` | `agent_work`, `agent_manage` |
 | `events` | `manage_events` |
-| `system` | `system`, `discover_tools` (always enabled) |
+| `system` | `system`, `discover_tools` |
+
+`discover_tools` is always exposed regardless of this setting. Every other
+tool — including the `system` tool — is filtered.
 
 **Example profiles:**
 ```bash
@@ -241,17 +387,124 @@ in `src/infrastructure/secrets/` and add it to the resolver chain.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SYNC_ENABLED` | `true` | Enable bidirectional GitHub state sync |
-| `SYNC_TIMEOUT_MS` | _(impl default)_ | Sync operation timeout |
-| `CACHE_DIRECTORY` | `.mcp-cache` | Directory for cache persistence |
+| `SYNC_TIMEOUT_MS` | `30000` | Sync operation timeout (ms) |
+| `SYNC_INTERVAL_MS` | `0` | Background sync interval in ms; `0` disables the interval |
+| `SYNC_RESOURCES` | `PROJECT,MILESTONE,ISSUE,SPRINT` | Comma-separated resource types to sync |
 | `WEBHOOK_SECRET` | _(unset)_ | HMAC secret for GitHub webhook signature validation |
 | `WEBHOOK_ALLOW_UNSIGNED` | `false` | **Security:** when no `WEBHOOK_SECRET` is set, webhooks are rejected (fail closed). Set `true` only in trusted dev to accept unsigned webhooks. |
-| `WEBHOOK_PORT` | `3001` | Port for the webhook HTTP listener |
+| `HTTP_PORT` | `3001` | Port of the HTTP listener (`/webhooks`, `/events/*`, `/mcp`, `/a2a`, `/agui`, `/api/v1`, `/ui`, `/health`, OAuth metadata; see [deployment.md](deployment.md#http-surfaces)) |
+| `HTTP_HOST` | `127.0.0.1` | Interface the HTTP server binds. Loopback by default; set `0.0.0.0` (or a specific interface) explicitly to accept external traffic — required inside containers that publish `HTTP_PORT`. |
+| `HTTP_TRUSTED_PROXIES` | _(unset)_ | Comma-separated exact IPs of reverse proxies. `X-Forwarded-For` is used for rate-limit keying only when the socket peer is in this list; otherwise it is ignored and the socket address is used. |
+| `EVENTS_AUTH_TOKEN` | _(unset)_ | Bearer token required on every `/events/*` route (SSE stream, subscribe/unsubscribe, replay, recent). Resolved via `getSecret()` (so `SECRETS_DIR` works) on each request. With no token the routes fail closed (HTTP 503). `/webhooks/github` (HMAC) and `/health` are unaffected. |
+| `EVENTS_ALLOW_UNAUTHENTICATED` | `false` | **Security:** set `true` only in trusted dev to serve `/events/*` without a token; a warning is logged at startup. |
+| `HTTP_TIMEOUT_MS` | `5000` | Socket timeout (ms) for every HTTP route. Streaming routes (`/events/stream`, `/agui`, `/a2a` streams) lift it per connection. |
+| `HTTP_ALLOWED_ORIGINS` | `""` | Comma-separated list of exact allowed CORS origins. `*` is **refused at startup** when `EVENTS_AUTH_TOKEN` or `OAUTH_ISSUER` is set (wildcard + credentials); it is accepted, with a warning, only without inbound credentials (trusted dev). |
+| `HTTP_RATE_LIMIT` | `100` | Max requests per client IP per window, across every HTTP route |
+| `HTTP_RATE_WINDOW_MS` | `60000` | Rate-limit window (ms) |
 | `SSE_ENABLED` | `true` | Enable server-sent events streaming |
+| `MCP_HTTP_ENABLED` | `false` | Serve the MCP tools over stateless Streamable HTTP at `POST /mcp` on the HTTP listener (same tools, prompts, resources, policy and audit as stdio). Requires inbound auth (`EVENTS_AUTH_TOKEN` or `OAUTH_*`); a browser `Origin` must be on `HTTP_ALLOWED_ORIGINS`. See [deployment.md](deployment.md#remote-mcp). |
+| `AGUI_ENABLED` | `false` | Stream dashboard state to a UI at `POST /agui` as an [AG-UI](https://docs.ag-ui.com) event stream (snapshot, JSON Patch deltas, domain events). Requires inbound auth. Starts the HTTP server. See [features/ag-ui.md](features/ag-ui.md). |
+| `AGUI_DEBOUNCE_MS` | `500` | Domain events arriving within this window share one state recomputation |
+| `AGUI_REFRESH_MS` | `0` (events only) | While someone watches, also recompute this often (costs GitHub reads); `0` = only when events arrive |
+| `AGUI_KEEPALIVE_MS` | `15000` | Keep-alive comment period on an idle AG-UI stream |
+| `AGUI_MAX_QUEUE` | `100` | Events buffered for a slow viewer before it is resynchronized with a fresh snapshot |
+| `A2A_ENABLED` | `false` | Serve the A2A v1 adapter on the HTTP listener: the public agent card at `GET /.well-known/agent-card.json` and the authenticated JSON-RPC endpoint `POST /a2a` over the task pool. Needs `A2A_PROJECT_ID` (startup error without it) and inbound auth. See [features/a2a.md](features/a2a.md). |
+| `A2A_PROJECT_ID` | _(unset)_ | The GitHub Project (v2 node id, `PVT_...`) whose issue items are the A2A task pool. Required with `A2A_ENABLED`. |
+| `A2A_TASK_LABEL` | `a2a` | Label put on every issue created through A2A `SendMessage`. |
+| `A2A_PUBLIC_URL` | _(derived)_ | Public base URL published in the agent card (`<url>/a2a` is the JSON-RPC endpoint). Default `http://HTTP_HOST:HTTP_PORT` (`localhost` for a wildcard bind). Set it behind a reverse proxy. |
+| `DASHBOARD_ENABLED` | `false` | Serve the read-only dashboard JSON API under `/api/v1` on the HTTP listener (and `/ui` when the UI is built). Requires inbound auth (`EVENTS_AUTH_TOKEN` or `OAUTH_*`); `projectId` defaults to `PROJECT_ID`. Turning it on starts the listener. See [features/dashboard-api.md](features/dashboard-api.md). |
+| `EVENT_RETENTION_DAYS` | `7` | Days to retain stored events |
+| `INSIGHT_PUSH_INTERVAL_MS` | `0` (off) | Interval at which insights are recomputed and `insight.raised` / `insight.worsened` events are published to the event stream; a persistent insight is not re-published until it worsens |
+| `PROJECT_ID` | _(unset)_ | The default GitHub Project (v2 node id, `PVT_...`). Every project-scoped action uses it when `projectId` is omitted (an explicit `projectId` wins; destructive actions such as `manage_project.delete` always need an explicit one); with neither, the call fails `PROJECT_REQUIRED`. It is also the project the insight push watches: when unset the push stays off and the server logs why |
+| `MAX_EVENTS_IN_MEMORY` | `1000` | Max events held in memory |
+
+### Inbound HTTP Authentication (`/events/*`)
+
+The HTTP listener (`HTTP_PORT`, default `3001`) protects its event
+endpoints with bearer authentication. With nothing configured (no
+`EVENTS_AUTH_TOKEN`, no `OAUTH_*`, no `EVENTS_ALLOW_UNAUTHENTICATED=true`) these
+endpoints fail closed with `503` ("API disabled: no inbound authentication is configured").
+
+Protected: `GET /events/stream`, `POST /events/subscribe`,
+`DELETE /events/subscribe/:id`, `GET /events/replay/:id`, `GET /events/recent`.
+The token is accepted from the `Authorization: Bearer` header **only** — never
+from the query string. `POST /webhooks/github` is unchanged (HMAC signature
+only). CORS preflight stays open and `Authorization` is an allowed header.
+
+`/health` returns only `{"status":"healthy"}` to anonymous callers; authenticated
+callers receive full stats (anything scraping stats anonymously must now send a
+bearer token).
+
+Two modes; if both are configured, either is accepted.
+
+**Shared bearer token**
+
+| Variable | Description |
+|----------|-------------|
+| `EVENTS_AUTH_TOKEN` | Shared secret clients send as `Authorization: Bearer <token>` (read through `getSecret()` on every request, so rotation and `SECRETS_DIR` work; compared via SHA-256 + `timingSafeEqual`) |
+
+**OAuth 2.1 resource server** (MCP authorization spec 2025-06-18; RFC 9728 / 6750 / 8707 / 8414)
+
+| Variable | Description |
+|----------|-------------|
+| `OAUTH_ISSUER` | Authorization server issuer (`https`, or `http` on loopback only) |
+| `OAUTH_AUDIENCE` | **Required with `OAUTH_ISSUER`.** Tokens minted for other audiences are rejected |
+| `OAUTH_JWKS_URI` | Optional. Otherwise discovered from `<issuer>/.well-known/oauth-authorization-server`, then `/.well-known/openid-configuration`; the discovered issuer must match |
+| `OAUTH_REQUIRED_SCOPES` | Space-separated scopes the token must carry (`scope` string or `scp` array) |
+| `OAUTH_RESOURCE_URL` | Canonical resource URL for RFC 9728 metadata; defaults to `OAUTH_AUDIENCE` when that is a URL |
+
+JWTs must use asymmetric algorithms (no `HS*`, no `none`), carry `exp`, and are
+checked with 30 s clock tolerance. Invalid OAuth config (e.g. issuer without
+audience) aborts boot.
+
+| Response | When |
+|----------|------|
+| `503` "API disabled: no inbound authentication is configured" | No authenticator configured and `EVENTS_ALLOW_UNAUTHENTICATED` not set |
+| `401` + `WWW-Authenticate: Bearer realm="github-project-manager-events"` | No/invalid credentials while an authenticator is configured (`error="invalid_token"` and `resource_metadata` added when relevant) |
+| `403` `insufficient_scope` | Token lacks required scopes (named in the response) |
+| `400` `invalid_request` | Malformed `Bearer` header |
+| `503` | JWKS/discovery unreachable (retried on the next request) |
+
+`GET /.well-known/oauth-protected-resource[/<resource path>]` serves RFC 9728
+metadata (public; only when a resource URL is known). SSE streams end at the
+token's `exp` with a final `event: auth_expired` (`{"reason":"token_expired"}`).
+Logs record reason codes only (`[SECURITY] unauthorized_access`), never tokens.
+
+**Behind a reverse proxy.** The per-IP rate limit that throttles bearer-token
+guessing is keyed on the socket peer address. Behind a load balancer every
+request would then share the proxy's address, so list the proxy's exact IP(s) in
+`HTTP_TRUSTED_PROXIES`: `X-Forwarded-For` is honored only when the socket peer
+is in that list; otherwise it is ignored.
+
+`HTTP_ALLOWED_ORIGINS=*` is rejected at startup while `EVENTS_AUTH_TOKEN` or
+`OAUTH_ISSUER` is configured; list exact origins instead.
+`EVENTS_ALLOW_UNAUTHENTICATED=true` (trusted dev only; logs a startup warning) is
+ignored when any credentials are configured.
+
+### Audit, Telemetry and Rate Limiting
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `AUDIT_LOG_ENABLED` | `true` | Write a JSONL record of every mutating tool call (actor = agent id, token login or `token`); set `false` to turn it off |
+| `MCP_READ_ONLY` | `false` | Refuse every write and destructive action (reads still work); a refused call returns a `PolicyDenied` error naming the policy |
+| `MCP_DENY_ACTIONS` | _(empty)_ | Comma-separated `tool.action` or `tool.*` entries refused regardless of effect, e.g. `manage_milestones.delete,manage_releases.*` |
+| `REMOTE_ORCHESTRATOR_PRINCIPALS` | _(empty)_ | Comma-separated principals (the authenticated `sub` of a remote `/mcp` caller) allowed to act as **any** agent. A caller authenticated by the shared secret (`EVENTS_AUTH_TOKEN`) has the fixed principal `shared-token`: it is not an orchestrator unless `shared-token` is listed here, so it may act only as agents it registered itself. Every other remote caller may act only as agents it registered itself (the agent record stores its `ownerPrincipal`); acting as another principal's agent, or as an agent registered over stdio, is refused `PolicyDenied`. stdio is unchanged. Audit records carry both `principal` and the agent id (`actor`) |
+| `AUDIT_LOG_PATH` | `.mcp-audit/mutations.jsonl` | Audit log file path |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | _(unset)_ | OTLP endpoint for trace export; export is active only when set |
+| `OTEL_SERVICE_NAME` | `mcp-github-project-manager` | Service name reported to OpenTelemetry |
+| `RATE_LIMIT_FLOOR` | `100` | Remaining GitHub GraphQL points below which callers back off |
+
+**Where decision state lives.** State that decides what an agent may do is on GitHub, not in the process: unpaid budget debits are in `unpaid-debits.json` on the `agent-registry` branch (sha compare-and-swap), so a restart or another replica still refuses `checkout_task` with `DEBITS_UNSETTLED` until they are paid; an `idempotencyKey` on `manage_issues` `create` is stamped as a hidden marker in the created issue body and looked up before creating, so a retry after a restart finds the existing issue (the in-memory key store is only a cache). The **audit log** (`AUDIT_LOG_PATH`) and the **event history** (`CACHE_DIRECTORY`) are per-instance files: run a single writer per deployment, or ship them to your log store; two replicas keep two separate histories.
+
+### Team process policy
+
+Not an environment variable: the stale-agent threshold (`stale.defaultMinutes`, `stale.perRole`) and the work-loop gates (`workLoop.requireReview`, `workLoop.requireLinkedPr`) live in `ops/policy.json` on the `agent-registry` branch. Read it with `system.policy`, change it with `system.update_policy` ([ADR-021](adr/021-team-process-policy-on-the-registry-branch.md)). Defaults: 30 minutes, review required, linked PR required. Operator security (`MCP_READ_ONLY`, `MCP_DENY_ACTIONS`) stays environment-only.
 
 ### Cache
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `CACHE_DIRECTORY` | `.mcp-cache` | Directory for persistent cache/event state |
 | `MAX_CACHE_ENTRIES` | `10000` | Maximum in-memory resource-cache entries before oldest-first eviction |
 
 ### Agent Orchestration
@@ -265,12 +518,21 @@ posts an audit comment on each reclaimed issue. One crash no longer blocks a tas
 |----------|---------|-------------|
 | `AGENT_RECLAIM_ENABLED` | `true` | Master switch for the auto-reclaim scheduler |
 | `AGENT_RECLAIM_INTERVAL_MS` | `300000` (5 min) | How often the reclaim sweep runs. `0` disables the loop. |
-| `AGENT_STALE_AFTER_MINUTES` | `30` | Heartbeat age after which a working agent is considered stale and its task reclaimed |
+| `COPILOT_AGENT_ENABLED` | `false` | Enables `agent_manage` `delegate_to_copilot` / `copilot_status` (GitHub Copilot coding agent as an external worker; needs a Copilot plan and a user token — see [Copilot worker](features/copilot-worker.md)). When off, both actions refuse with `COPILOT_DISABLED` |
 
-> **Note:** the first sweep may create the `agent-registry` issue + label in the repo
-> (the registry's documented bootstrap mechanism), the same side effect as any
-> `register_agent` / `list_agents` call. Set `AGENT_RECLAIM_ENABLED=false` if you never
-> use the agent layer.
+> **Note:** the sweep itself is read-only — a repository that has no agent registry (no
+> `agent-registry` branch and no legacy registry issue) is skipped, so the sweep never
+> creates the branch. The registry is created by the first `register_agent` /
+> `list_agents` call (its documented bootstrap mechanism). Set
+> `AGENT_RECLAIM_ENABLED=false` if you never use the agent layer.
+>
+> **Registry storage:** the registry is the file `registry.json` on the orphan branch
+> `agent-registry`, written through the GitHub Contents API with sha compare-and-swap.
+> The token therefore needs **`contents: write`** (fine-grained: Repository permissions →
+> Contents: Read and write; classic: `repo`), and no branch ruleset or protection may block
+> writes to `agent-registry`. The repository must have at least one commit. On first use
+> an existing legacy "Agent Registry" issue is migrated into the branch and its body is
+> replaced with a pointer.
 
 The remaining agent constants are compile-time (defined in
 `src/domain/agent-orchestration-types.ts`) and can be overridden by forking the source:
@@ -279,12 +541,17 @@ The remaining agent constants are compile-time (defined in
 |----------|---------|-------------|
 | `DEFAULT_HEARTBEAT_TIMEOUT_MINUTES` | `30` | Minutes before an agent is considered stale (no heartbeat) |
 | `DEFAULT_AGENT_BUDGET_TOKENS` | `500,000` | Default token budget per agent |
-| `AGENT_REGISTRY_LABEL` | `agent-registry` | GitHub issue label used for the agent registry |
+| `AGENT_REGISTRY_BRANCH` | `agent-registry` | Orphan branch that holds the agent registry file (`registry.json`) |
+| `AGENT_REGISTRY_FILE` | `registry.json` | Path of the registry file on that branch |
+| `AGENT_REGISTRY_LABEL` | `agent-registry` | Label of the legacy registry issue; used only to find an old registry to migrate |
 
 Agent orchestration custom fields (`agent_claimed_by`, `agent_claimed_at`, `agent_status`,
 `agent_work_branch`, `agent_pr_number`) are auto-provisioned in your GitHub Project by
 `ProjectFieldSetup` when `AUTO_CREATE_PROJECT_FIELDS=true` (the default), or on demand via
 the `manage_project/setup_agent_fields` (or `agent_manage/setup_fields`) action.
+They use the field types GitHub's `ProjectV2CustomFieldType` accepts: `text`
+(`agent_claimed_by`, `agent_claimed_at`, `agent_work_branch`), `single_select`
+(`agent_status`) and `number` (`agent_pr_number`).
 
 ---
 
@@ -308,7 +575,7 @@ mcp-github-project-manager
 Create a `.env` file in your project root:
 
 ```env
-# GitHub Configuration (Required)
+# GitHub Configuration (GITHUB_OWNER/GITHUB_REPO required; GITHUB_TOKEN is one of several credential options)
 GITHUB_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx
 GITHUB_OWNER=your-username
 GITHUB_REPO=your-repository
@@ -320,8 +587,8 @@ GOOGLE_API_KEY=xxxx
 PERPLEXITY_API_KEY=pplx-xxxx
 
 # AI Model Configuration (Optional)
-AI_MAIN_MODEL=claude-3-5-sonnet-20241022
-AI_FALLBACK_MODEL=gpt-4o
+# AI_MAIN_MODEL=claude-sonnet-4-20250514
+# AI_FALLBACK_MODEL=gpt-4o-mini
 
 # Server Configuration (Optional)
 NODE_ENV=development
@@ -498,29 +765,44 @@ docker run -it \
 
 ### Using Docker Compose
 
-Create a `docker-compose.yml`:
+The repository ships a `docker-compose.yml` at the root. It builds the image,
+passes the required GitHub variables through from your shell environment, and
+mounts a named volume for the cache:
 
 ```yaml
-version: '3.8'
 services:
   mcp-server:
     build: .
+    container_name: mcp-github-pm
+    restart: unless-stopped
     environment:
       - GITHUB_TOKEN=${GITHUB_TOKEN}
       - GITHUB_OWNER=${GITHUB_OWNER}
       - GITHUB_REPO=${GITHUB_REPO}
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
-      - NODE_ENV=production
-      - LOG_LEVEL=info
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - AI_MAIN_MODEL=${AI_MAIN_MODEL:-}
+      - HTTP_PORT=${HTTP_PORT:-3000}
+      - HTTP_HOST=${HTTP_HOST:-0.0.0.0}
+      - EVENTS_AUTH_TOKEN=${EVENTS_AUTH_TOKEN:-}
+      - LOG_FORMAT=${LOG_FORMAT:-json}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    ports:
+      - "${HTTP_PORT:-3000}:${HTTP_PORT:-3000}"
+    volumes:
+      - mcp-cache:/app/cache
+    # stdio transport — MCP clients connect via docker attach or exec
     stdin_open: true
-    tty: true
+    tty: false
+
+volumes:
+  mcp-cache:
+    driver: local
 ```
 
 Then run:
 
 ```bash
-docker-compose up
+docker compose up
 ```
 
 ### Environment File with Docker
@@ -604,7 +886,7 @@ The server validates configuration on startup. Common validation errors:
 
 | Error | Cause | Solution |
 |-------|-------|----------|
-| `GITHUB_TOKEN is required` | Token not set | Set GITHUB_TOKEN |
+| `No GitHub credentials found` | None of the six credential-chain methods resolved | Set `GITHUB_TOKEN`, run `mcp-github-project-manager auth login`, log in with `gh`, or configure a GitHub App |
 | `Invalid GitHub token format` | Malformed token | Check token starts with `ghp_`, `gho_`, or `github_pat_` |
 | `GITHUB_OWNER is required` | Owner not set | Set GITHUB_OWNER |
 | `GITHUB_REPO is required` | Repo not set | Set GITHUB_REPO |
@@ -630,11 +912,19 @@ env | grep -E "GITHUB_|ANTHROPIC_|OPENAI_|AI_"
 
 ```env
 # ===========================
-# Required: GitHub Configuration
+# Required: Repository (+ optional token)
 # ===========================
-GITHUB_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx
+# GITHUB_TOKEN is optional — see "GitHub Credential Chain" (App, OAuth `auth login`, gh CLI also work)
+# GITHUB_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx
 GITHUB_OWNER=your-username
 GITHUB_REPO=your-repository
+
+# ===========================
+# GitHub App auth (optional) — all three, or none
+# ===========================
+# GITHUB_APP_ID=
+# GITHUB_APP_PRIVATE_KEY=
+# GITHUB_APP_INSTALLATION_ID=
 
 # ===========================
 # AI Provider Configuration
@@ -647,11 +937,20 @@ PERPLEXITY_API_KEY=pplx-xxxx
 
 # ===========================
 # AI Model Configuration
+# No defaults — configure the models you want to use
 # ===========================
-AI_MAIN_MODEL=claude-3-5-sonnet-20241022
-AI_RESEARCH_MODEL=perplexity-llama-3.1-sonar-large-128k-online
-AI_FALLBACK_MODEL=gpt-4o
-AI_PRD_MODEL=claude-3-5-sonnet-20241022
+# AI_MAIN_MODEL=your-main-model
+# AI_RESEARCH_MODEL=your-research-model
+# AI_FALLBACK_MODEL=your-fallback-model
+# AI_PRD_MODEL=your-prd-model
+
+# ===========================
+# Per-role AI provider overrides (optional)
+# ===========================
+# AI_MAIN_PROVIDER=openai-compatible
+# AI_MAIN_BASE_URL=https://openrouter.ai/api/v1
+# AI_MAIN_API_KEY=sk-or-v1-...
+# AI_MAIN_MODEL=deepseek/deepseek-chat
 
 # ===========================
 # AI Task Generation
@@ -685,7 +984,6 @@ AI_BATCH_SIZE=10
 # ===========================
 AGENT_RECLAIM_ENABLED=true
 AGENT_RECLAIM_INTERVAL_MS=300000
-AGENT_STALE_AFTER_MINUTES=30
 
 # ===========================
 # Server Configuration
@@ -693,11 +991,42 @@ AGENT_STALE_AFTER_MINUTES=30
 NODE_ENV=development
 LOG_LEVEL=info
 LOG_FORMAT=text
+# GH_CLI_TOKEN_FALLBACK=true
+
+# ===========================
+# Secrets / Webhooks / Cache
+# ===========================
+# SECRETS_DIR=/run/secrets
+# WEBHOOK_SECRET=your_webhook_secret
+# WEBHOOK_ALLOW_UNSIGNED=false
+# HTTP_PORT=3001
+# HTTP_HOST=127.0.0.1          # set 0.0.0.0 to expose externally
+# HTTP_TRUSTED_PROXIES=        # comma-separated proxy IPs whose X-Forwarded-For is trusted
+# EVENTS_AUTH_TOKEN=change_me     # bearer token for /events/*; unset => 503 (fail closed)
+# EVENTS_ALLOW_UNAUTHENTICATED=false
+# AUDIT_LOG_ENABLED=true
+# MCP_READ_ONLY=false
+# MCP_DENY_ACTIONS=
+# AUDIT_LOG_PATH=.mcp-audit/mutations.jsonl
+# OTEL_EXPORTER_OTLP_ENDPOINT=
+# OTEL_SERVICE_NAME=mcp-github-project-manager
+# RATE_LIMIT_FLOOR=100
+# SYNC_ENABLED=true
+# SSE_ENABLED=true
+# CACHE_DIRECTORY=.mcp-cache
+# MAX_CACHE_ENTRIES=10000
+
 # ===========================
 # Tool Exposure
 # ===========================
-# Comma-separated list of compound tool groups to expose (default: all)
+# Comma-separated list of compound tool GROUP names to expose (default: all).
+# These are group names, not tool names — a tool name here exposes nothing.
+# Available groups: core, ai, agents, events, system
 MCP_TOOL_GROUPS=all
+
+# Role preset: worker | reviewer | orchestrator | pm | exec | all (default).
+# Lists only that role's tools (~34 KB for worker instead of ~148 KB for all).
+MCP_TOOL_PRESET=all
 ```
 
 ---
@@ -705,6 +1034,7 @@ MCP_TOOL_GROUPS=all
 ## See Also
 
 - [Troubleshooting Guide](TROUBLESHOOTING.md) - Common issues and solutions
-- [Tool Reference](TOOLS.md) - 16 compound tools (134 actions) documented
+- [Tool Reference](TOOLS.md) - <!-- count:tools -->21<!-- /count --> compound tools (<!-- count:actions -->191<!-- /count --> actions) documented
 - [API Reference](API.md) - Service and infrastructure APIs
 - [User Guide](user-guide.md) - Getting started guide
+- [Deployment Guide](deployment.md) - Docker and client installation

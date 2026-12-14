@@ -1,18 +1,16 @@
-import { generateObject } from "ai";
+import { generateText, Output } from "ai";
 import { z } from "zod";
-import type { AITask } from "../../domain/ai-types.js";
+import type { AITask } from "../../domain/ai-types";
 import {
   isTaskPhaseStatus,
   type TaskBlocker,
   type TaskLifecycleState,
   type TaskPhaseInfo,
-} from "../../domain/feature-lifecycle-types.js";
-import { type ILogger, Logger } from "../../infrastructure/logger";
-import { AIServiceFactory } from "../ai/AIServiceFactory.js";
-import {
-  FEATURE_PROMPT_CONFIGS,
-  formatFeaturePrompt,
-} from "../ai/prompts/FeatureAdditionPrompts.js";
+} from "../../domain/feature-lifecycle-types";
+import { getLogger, type ILogger } from "../../infrastructure/logger";
+import { AIServiceFactory } from "../ai/AIServiceFactory";
+import { defaultPromptRegistry } from "../ai/prompts";
+import { FEATURE_PROMPT_CONFIGS } from "../ai/prompts/FeatureAdditionPrompts";
 import { InputSanitizer } from "../utils/InputSanitizer";
 import { safeCall } from "../utils/safeCall";
 
@@ -32,11 +30,11 @@ export class TaskLifecycleService {
    * @param aiFactory - AI service factory for model access. When omitted (DI mode),
    *   defaults to the global singleton via `AIServiceFactory.getInstance()`.
    * @param logger - Logger instance for diagnostics. When omitted, defaults to
-   *   the global singleton via `Logger.getInstance()`.
+   *   a prefixed console logger via `getLogger()`.
    */
   constructor(aiFactory?: AIServiceFactory, logger?: ILogger) {
     this.aiFactory = aiFactory ?? AIServiceFactory.getInstance();
-    this.logger = logger ?? Logger.getInstance();
+    this.logger = logger ?? getLogger("TaskLifecycleService");
   }
 
   // ---------------------------------------------------------------------------
@@ -147,13 +145,13 @@ export class TaskLifecycleService {
       if (!model) {
         this.logger.error("Task lifecycle recommendations failed: AI service is not available");
         throw new Error(
-          "AI service is not available. Please configure at least one AI provider (ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY, or PERPLEXITY_API_KEY)."
+          "AI service is not available. Please configure at least one AI provider (ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY, PERPLEXITY_API_KEY, or GOOGLE_VERTEX_PROJECT with Application Default Credentials)."
         );
       }
 
-      const prompt = formatFeaturePrompt(config.userPrompt, {
+      const prompt = defaultPromptRegistry.render(config.userPromptId, {
         taskTitle: InputSanitizer.sanitizeTaskContent(`Task ${taskLifecycle.taskId}`),
-        currentPhase: taskLifecycle.currentPhase,
+        currentPhase: String(taskLifecycle.currentPhase),
         progressData: JSON.stringify(taskLifecycle.phases),
         blockers: JSON.stringify(taskLifecycle.blockers),
         teamContext: "Standard development team",
@@ -164,19 +162,19 @@ export class TaskLifecycleService {
         recommendations: z.array(z.string()).describe("Strategic recommendations"),
       });
 
-      const result = await generateObject({
+      const result = await generateText({
         model,
-        system: config.systemPrompt,
+        instructions: defaultPromptRegistry.render(config.systemPromptId),
         prompt,
-        schema: LifecycleAnalysisSchema,
+        output: Output.object({ schema: LifecycleAnalysisSchema }),
         maxOutputTokens: config.maxTokens,
         temperature: config.temperature,
       });
 
       return {
-        nextActions: result.object.nextActions,
+        nextActions: result.output.nextActions,
         blockers: taskLifecycle.blockers.map((b) => b.description),
-        recommendations: result.object.recommendations,
+        recommendations: result.output.recommendations,
         estimatedCompletion: this.calculateEstimatedCompletion(taskLifecycle),
       };
     });

@@ -1,3 +1,4 @@
+import { vi } from "vitest";
 /**
  * Platform Validation E2E Tests
  *
@@ -37,6 +38,7 @@
  */
 
 import { MCPToolTestUtils } from "../utils/MCPToolTestUtils";
+import { asArray, asRecord, isRecord, type JsonObject } from "../utils/payload";
 
 // Check for real credentials
 const hasRealCredentials = (): boolean => {
@@ -53,29 +55,62 @@ const hasRealCredentials = (): boolean => {
 /**
  * Unwrap MCP tool response to get the actual payload
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function data(response: any): any {
-  if (!response || typeof response !== "object") return response;
+function data(response: unknown): unknown {
+  if (!isRecord(response)) return response;
 
   if (response.structuredContent) {
     const inner = response.structuredContent;
-    if (inner && typeof inner === "object" && inner.structuredContent !== undefined) {
+    if (isRecord(inner) && inner.structuredContent !== undefined) {
       return data(inner);
     }
     return inner;
   }
 
-  if (Array.isArray(response.content) && response.content[0]?.text) {
+  const first = Array.isArray(response.content) ? response.content[0] : undefined;
+  if (isRecord(first) && typeof first.text === "string" && first.text) {
     try {
-      const parsed = JSON.parse(response.content[0].text);
-      return data(parsed);
+      return data(JSON.parse(first.text));
     } catch {
-      return response.content[0].text;
+      return first.text;
     }
   }
 
   return response;
 }
+
+/** Narrow a payload field to a string or fail naming the field. */
+function str(value: unknown, what: string): string {
+  if (typeof value !== "string") {
+    throw new Error(`Expected ${what} to be a string, got ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+/** Narrow a payload field to a number or fail naming the field. */
+function num(value: unknown, what: string): number {
+  if (typeof value !== "number") {
+    throw new Error(`Expected ${what} to be a number, got ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+/** Unwrap a tool response whose payload must be a JSON object. */
+function record(response: unknown): JsonObject {
+  return asRecord(data(response), "tool payload");
+}
+
+/** Unwrap a tool response whose payload must be a JSON array. */
+function list(response: unknown): unknown[] {
+  return asArray(data(response), "tool payload");
+}
+
+/**
+ * The live API is slow: a single tool call that creates a project, a field or
+ * an agent can take 10-25 seconds. The global test timeout is 10s, which is
+ * right for the unit suites and too short here - the failures were timeouts,
+ * not broken behaviour.
+ */
+vi.setConfig({ testTimeout: 30000 });
 
 describe("Platform Validation E2E", () => {
   let utils: MCPToolTestUtils | undefined;
@@ -154,7 +189,7 @@ describe("Platform Validation E2E", () => {
       }
 
       const result = await utils.callTool("discover_tools", {});
-      const catalog = data(result);
+      const catalog = record(result);
 
       // discover_tools returns the tool catalog - object with domain keys
       expect(catalog).toBeDefined();
@@ -177,7 +212,7 @@ describe("Platform Validation E2E", () => {
       const result = await utils.callTool("discover_tools", {
         domain: "issues",
       });
-      const schema = data(result);
+      const schema = record(result);
 
       expect(schema).toBeDefined();
       expect(schema.tool).toBe("manage_issues");
@@ -197,18 +232,18 @@ describe("Platform Validation E2E", () => {
         return;
       }
 
-      const project = data(
-        await utils.callTool("manage_project", {
+      const project = record(
+        await utils.callOutcomeData("manage_project", {
           action: "create",
           title: `Platform Test Project ${runId}`,
-          shortDescription: "E2E test validating platform capabilities",
+          description: "E2E test validating platform capabilities",
           visibility: "private",
         })
       );
 
       expect(project.id).toBeDefined();
       expect(project.title).toContain("Platform Test Project");
-      projectId = project.id;
+      projectId = str(project.id, "project.id");
     });
 
     it("should create a milestone with deadline tracking", async () => {
@@ -221,8 +256,8 @@ describe("Platform Validation E2E", () => {
         return;
       }
 
-      const milestone = data(
-        await utils.callTool("manage_milestones", {
+      const milestone = record(
+        await utils.callOutcomeData("manage_milestones", {
           action: "create",
           title: `v1.0 Release ${runId}`,
           description: "First release milestone",
@@ -232,7 +267,7 @@ describe("Platform Validation E2E", () => {
 
       expect(milestone.id).toBeDefined();
       expect(milestone.title).toContain("v1.0 Release");
-      milestoneId = milestone.id;
+      milestoneId = str(milestone.id, "milestone.id");
     });
 
     it("should create issues with labels and priorities", async () => {
@@ -241,8 +276,8 @@ describe("Platform Validation E2E", () => {
         return;
       }
 
-      const issue = data(
-        await utils.callTool("manage_issues", {
+      const issue = record(
+        await utils.callOutcomeData("manage_issues", {
           action: "create",
           title: `Platform Test Issue ${runId}`,
           description: "Test issue for platform validation",
@@ -252,12 +287,12 @@ describe("Platform Validation E2E", () => {
       );
 
       expect(issue.id).toBeDefined();
-      expect(issue.number).toBeGreaterThan(0);
-      issueId = issue.id;
-      issueNumber = issue.number;
+      expect(num(issue.number, "issue.number")).toBeGreaterThan(0);
+      issueId = str(issue.id, "issue.id");
+      issueNumber = num(issue.number, "issue.number");
 
       // Add to project
-      await utils.callTool("manage_project", {
+      await utils.callOutcomeData("manage_project", {
         action: "add_item",
         projectId,
         contentId: issue.id,
@@ -271,8 +306,8 @@ describe("Platform Validation E2E", () => {
         return;
       }
 
-      const issues = data(
-        await utils.callTool("manage_issues", {
+      const issues = list(
+        await utils.callListItems("manage_issues", {
           action: "list",
           status: "all",
           limit: 10,
@@ -293,8 +328,8 @@ describe("Platform Validation E2E", () => {
         return;
       }
 
-      const updated = data(
-        await utils.callTool("manage_issues", {
+      const updated = record(
+        await utils.callOutcomeData("manage_issues", {
           action: "update",
           issueId,
           title: `Platform Test Issue Updated ${runId}`,
@@ -316,7 +351,7 @@ describe("Platform Validation E2E", () => {
         return;
       }
 
-      const agent = data(
+      const agent = record(
         await utils.callTool("agent_work", {
           action: "register",
           name: `platform-engineer-${runId}`,
@@ -329,7 +364,7 @@ describe("Platform Validation E2E", () => {
       expect(agent.id).toBeDefined();
       expect(agent.name).toContain("platform-engineer");
       expect(agent.status).toBe("idle");
-      agentId = agent.id;
+      agentId = str(agent.id, "agent.id");
       registeredAgentIds.push(agentId);
     });
 
@@ -343,7 +378,7 @@ describe("Platform Validation E2E", () => {
         return;
       }
 
-      const checkout = data(
+      const checkout = record(
         await utils.callTool("agent_work", {
           action: "checkout_task",
           agentId,
@@ -373,7 +408,7 @@ describe("Platform Validation E2E", () => {
         return;
       }
 
-      const heartbeat = data(
+      const heartbeat = record(
         await utils.callTool("agent_work", {
           action: "heartbeat",
           agentId,
@@ -397,7 +432,7 @@ describe("Platform Validation E2E", () => {
         return;
       }
 
-      const product = data(
+      const product = record(
         await utils.callTool("agent_manage", {
           action: "submit_work_product",
           agentId,
@@ -426,7 +461,7 @@ describe("Platform Validation E2E", () => {
         return;
       }
 
-      const complete = data(
+      const complete = record(
         await utils.callTool("agent_work", {
           action: "complete_task",
           agentId,
@@ -459,19 +494,19 @@ describe("Platform Validation E2E", () => {
         return;
       }
 
-      const budget = data(
+      const budget = record(
         await utils.callTool("agent_manage", {
           action: "set_budget",
           agentId,
           totalTokens: 500000,
-          warningThreshold: 0.8,
+          warningFraction: 0.8,
           hardStop: true,
         })
       );
 
       expect(budget.totalTokens).toBe(500000);
 
-      const status = data(
+      const status = record(
         await utils.callTool("agent_manage", {
           action: "get_budget",
           agentId,
@@ -491,7 +526,7 @@ describe("Platform Validation E2E", () => {
         return;
       }
 
-      const usage = data(
+      const usage = record(
         await utils.callTool("agent_manage", {
           action: "record_usage",
           agentId,
@@ -514,7 +549,7 @@ describe("Platform Validation E2E", () => {
         return;
       }
 
-      const activity = data(
+      const activity = record(
         await utils.callTool("agent_manage", {
           action: "get_activity",
           includeOffline: true,
@@ -523,7 +558,7 @@ describe("Platform Validation E2E", () => {
 
       expect(activity.agents).toBeDefined();
       expect(Array.isArray(activity.agents)).toBe(true);
-      expect(activity.agents.length).toBeGreaterThan(0);
+      expect(asArray(activity.agents, "activity.agents").length).toBeGreaterThan(0);
     });
 
     it("should return aggregate metrics", async () => {
@@ -532,7 +567,7 @@ describe("Platform Validation E2E", () => {
         return;
       }
 
-      const metrics = data(
+      const metrics = record(
         await utils.callTool("agent_manage", {
           action: "get_metrics",
         })
@@ -560,7 +595,7 @@ describe("Platform Validation E2E", () => {
       }
 
       // Create a reviewer agent
-      const reviewer = data(
+      const reviewer = record(
         await utils.callTool("agent_work", {
           action: "register",
           name: `platform-reviewer-${runId}`,
@@ -568,11 +603,11 @@ describe("Platform Validation E2E", () => {
           runtime: "claude-code",
         })
       );
-      registeredAgentIds.push(reviewer.id);
+      registeredAgentIds.push(str(reviewer.id, "reviewer.id"));
 
       // Create a task for review
-      const issue = data(
-        await utils.callTool("manage_issues", {
+      const issue = record(
+        await utils.callOutcomeData("manage_issues", {
           action: "create",
           title: `Review Test Issue ${runId}`,
           description: "Issue for review workflow test",
@@ -580,7 +615,7 @@ describe("Platform Validation E2E", () => {
           assignees: [],
         })
       );
-      await utils.callTool("manage_project", {
+      await utils.callOutcomeData("manage_project", {
         action: "add_item",
         projectId,
         contentId: issue.id,
@@ -588,7 +623,7 @@ describe("Platform Validation E2E", () => {
       });
 
       // Engineer checks out and works on it
-      const checkout = data(
+      const checkout = record(
         await utils.callTool("agent_work", {
           action: "checkout_task",
           agentId,
@@ -599,7 +634,7 @@ describe("Platform Validation E2E", () => {
 
       if (checkout?.success && checkout?.issueNumber) {
         // Submit for review
-        const submitted = data(
+        const submitted = record(
           await utils.callTool("agent_work", {
             action: "submit_for_review",
             agentId,
@@ -612,7 +647,7 @@ describe("Platform Validation E2E", () => {
 
         if (submitted.success) {
           // Reviewer approves
-          const approved = data(
+          const approved = record(
             await utils.callTool("agent_work", {
               action: "approve_task",
               reviewerId: reviewer.id,
@@ -638,7 +673,7 @@ describe("Platform Validation E2E", () => {
         return;
       }
 
-      const sprint = data(
+      const outcome = record(
         await utils.callTool("manage_sprints", {
           action: "create",
           title: `Platform Sprint ${runId}`,
@@ -648,16 +683,19 @@ describe("Platform Validation E2E", () => {
           projectId,
         })
       );
+      expect(outcome.ok).toBe(true);
+      const sprint = asRecord(outcome.data, "created sprint");
 
       expect(sprint.id).toBeDefined();
       expect(sprint.title).toContain("Platform Sprint");
 
-      const sprints = data(
+      const sprints = record(
         await utils.callTool("manage_sprints", {
           action: "list",
+          projectId,
         })
       );
-      expect(Array.isArray(sprints)).toBe(true);
+      expect(Array.isArray(sprints.items)).toBe(true);
     });
   });
 

@@ -19,24 +19,59 @@ vi.mock("ai", () => ({
   // AIServiceFactory wraps every model for usage metering; a module mock
   // must provide this or model construction throws.
   wrapLanguageModel: ({ model }: { model: unknown }) => model,
-  generateObject: vi.fn(),
+  Output: {
+    object: ({ schema }: { schema: unknown }) => ({ schema }),
+    array: ({ element }: { element: unknown }) => ({ element }),
+  },
   generateText: vi.fn(),
 }));
 
-import { generateObject, generateText } from "ai";
+import { generateText } from "ai";
 import type { MCPResponse, MCPSuccessResponse } from "../../domain/mcp-types";
 import { executeParsePRD, parsePRDTool } from "../../infrastructure/tools/ai-tasks/ParsePRDTool";
+import { generateTextResult, structuredOutputResult } from "../helpers/aiFakes";
+import { must } from "../helpers/must";
+
+/** The slice of the parse_prd structured payload these tests read. */
+interface ParsedPRDData {
+  tasks: Array<{
+    id: string;
+    title: string;
+    description: string;
+    status: string;
+    priority: string;
+    acceptanceCriteria: unknown;
+    executionContext?: {
+      businessObjective: string;
+      userImpact: unknown;
+      successMetrics: unknown;
+      parentFeature: unknown;
+      technicalConstraints: unknown;
+      prdContextSummary: unknown;
+    };
+    enhancedAcceptanceCriteria?: unknown[];
+    implementationGuidance?: unknown;
+  }>;
+  traceabilityMatrix?: {
+    id: string;
+    projectId: string;
+    tasks: unknown;
+    coverage: unknown;
+  };
+  metrics: { totalEffort: unknown; avgComplexity: unknown; estimatedDuration: unknown };
+  recommendations: { startWithTasks: unknown; highPriorityTasks: unknown };
+  summary: string;
+}
 
 // Helper function to extract data from MCP response
-function extractDataFromMCPResponse(response: MCPResponse): any {
+function extractDataFromMCPResponse(response: MCPResponse): ParsedPRDData | null {
   if (response.status === "success") {
     const successResponse = response as MCPSuccessResponse;
     if (successResponse.output.content) {
       try {
         return JSON.parse(successResponse.output.content);
       } catch {
-        // If content is not JSON, return as is
-        return { content: successResponse.output.content };
+        throw new Error(`parse_prd returned non-JSON content: ${successResponse.output.content}`);
       }
     }
   }
@@ -103,16 +138,26 @@ describe("ParsePRDTool - Enhanced Context Generation", () => {
     ];
 
     // Mock different responses based on what's being generated
-    generateObject.mockImplementation((params: any) => {
+    vi.mocked(generateText).mockImplementation((params) => {
+      // Plain text calls (no structured `output`) get the canned completion text.
+      if (!("output" in params)) {
+        return Promise.resolve(
+          generateTextResult(
+            "Task generation completed successfully. Generated comprehensive tasks with enhanced context."
+          )
+        );
+      }
+      const prompt =
+        "prompt" in params && typeof params.prompt === "string" ? params.prompt : undefined;
       // Check if this is a task generation call
-      if (params.prompt?.includes("task")) {
-        return Promise.resolve({ object: mockTasks });
+      if (prompt?.includes("task")) {
+        return Promise.resolve(structuredOutputResult(mockTasks));
       }
 
       // Mock feature extraction response (expects array of features)
-      if (params.prompt && (params.prompt.includes("PRD") || params.prompt.includes("feature"))) {
-        return Promise.resolve({
-          object: [
+      if (prompt && (prompt.includes("PRD") || prompt.includes("feature"))) {
+        return Promise.resolve(
+          structuredOutputResult([
             {
               id: "user-auth",
               title: "User Authentication",
@@ -147,16 +192,12 @@ describe("ParsePRDTool - Enhanced Context Generation", () => {
               estimatedComplexity: 6,
               dependencies: ["user-auth"],
             },
-          ],
-        });
+          ])
+        );
       }
 
       // Default response
-      return Promise.resolve({ object: mockTasks });
-    });
-
-    generateText.mockResolvedValue({
-      text: "Task generation completed successfully. Generated comprehensive tasks with enhanced context.",
+      return Promise.resolve(structuredOutputResult(mockTasks));
     });
   });
 
@@ -253,7 +294,7 @@ Build a modern e-commerce platform to increase online sales and improve customer
       expect(result).toBeDefined();
       expect(result.status).toBe("success");
 
-      const data = extractDataFromMCPResponse(result);
+      const data = must(extractDataFromMCPResponse(result), "parse_prd payload");
       expect(data).toBeDefined();
       expect(data.tasks).toBeDefined();
       expect(Array.isArray(data.tasks)).toBe(true);
@@ -353,7 +394,7 @@ Build a modern e-commerce platform to increase online sales and improve customer
       expect(result).toBeDefined();
       expect(result.status).toBe("success");
 
-      const data = extractDataFromMCPResponse(result);
+      const data = must(extractDataFromMCPResponse(result), "parse_prd payload");
       expect(data).toBeDefined();
       expect(data.tasks).toBeDefined();
       expect(data.tasks.length).toBeGreaterThan(0);
@@ -393,7 +434,7 @@ Build a modern e-commerce platform to increase online sales and improve customer
       expect(result).toBeDefined();
       expect(result.status).toBe("success");
 
-      const data = extractDataFromMCPResponse(result);
+      const data = must(extractDataFromMCPResponse(result), "parse_prd payload");
       expect(data).toBeDefined();
       expect(data.tasks).toBeDefined();
       expect(data.tasks.length).toBeGreaterThan(0);
@@ -445,7 +486,7 @@ Build a modern e-commerce platform to increase online sales and improve customer
         expect(result).toBeDefined();
         expect(result.status).toBe("success");
 
-        const data = extractDataFromMCPResponse(result);
+        const data = must(extractDataFromMCPResponse(result), "parse_prd payload");
         expect(data).toBeDefined();
         expect(data.tasks).toBeDefined();
         expect(data.tasks.length).toBeGreaterThan(0);
@@ -455,7 +496,8 @@ Build a modern e-commerce platform to increase online sales and improve customer
     it("should handle invalid PRD content gracefully", async () => {
       // Arrange
       const args = {
-        prdContent: "This is not a valid PRD format",
+        prdContent:
+          "This is not a valid PRD format. It is plain prose with no sections, no requirements and no structure at all, only filler.",
         maxTasks: 2,
         includeSubtasks: false,
         autoEstimate: true,
@@ -481,32 +523,11 @@ Build a modern e-commerce platform to increase online sales and improve customer
       // May succeed with basic tasks or return error, both are acceptable
     });
 
-    it("should handle empty PRD content", async () => {
-      // Arrange
-      const args = {
-        prdContent: "",
-        maxTasks: 1,
-        includeSubtasks: false,
-        autoEstimate: true,
-        autoPrioritize: true,
-        autoDetectDependencies: true,
-        projectType: "web-app" as const,
-        createLifecycle: false,
-        createTraceabilityMatrix: false,
-        includeUseCases: false,
-        projectId: "test-empty",
-        enhancedGeneration: true,
-        contextLevel: "minimal" as const,
-        includeBusinessContext: false,
-        includeTechnicalContext: false,
-        includeImplementationGuidance: false,
-      };
-
-      // Act
-      const result = await executeParsePRD(args);
-
-      // Assert - Should not throw
-      expect(result).toBeDefined();
+    it("should reject empty PRD content with a field-level validation error", async () => {
+      await expect(executeParsePRD({ prdContent: "", maxTasks: 1 })).rejects.toMatchObject({
+        name: "ToolArgumentError",
+        issues: [expect.objectContaining({ path: "prdContent" })],
+      });
     });
   });
 

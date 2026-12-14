@@ -1,67 +1,110 @@
-import { createAppAuth } from "@octokit/auth-app";
 import { Octokit } from "@octokit/rest";
+import type { RepoAllowList, RepoRef } from "../../domain/repo-ref";
+import { formatRepoRef, isRepoAllowed, sameRepo } from "../../domain/repo-ref";
+import type { GitHubAuth } from "./auth/GitHubAuth";
 import { GitHubConfig } from "./GitHubConfig";
 import { GitHubErrorHandler } from "./GitHubErrorHandler";
-import { RateLimitManager } from "./RateLimitManager";
+import { GitHubRequestExecutor } from "./GitHubRequestExecutor";
+import type { RateLimitManager } from "./RateLimitManager";
 import type { IGitHubRepository } from "./repositories/BaseRepository";
-import { GitHubAutomationRuleRepository } from "./repositories/GitHubAutomationRuleRepository";
+import { GitHubDraftIssueRepository } from "./repositories/GitHubDraftIssueRepository";
+import { GitHubFieldValueRepository } from "./repositories/GitHubFieldValueRepository";
+import { GitHubIssueCommentRepository } from "./repositories/GitHubIssueCommentRepository";
 import { GitHubIssueRepository } from "./repositories/GitHubIssueRepository";
+import { GitHubLabelRepository } from "./repositories/GitHubLabelRepository";
 import { GitHubMilestoneRepository } from "./repositories/GitHubMilestoneRepository";
+import { GitHubProjectAnalyticsRepository } from "./repositories/GitHubProjectAnalyticsRepository";
+import { GitHubProjectItemRepository } from "./repositories/GitHubProjectItemRepository";
+import { GitHubProjectLinkingRepository } from "./repositories/GitHubProjectLinkingRepository";
 import { GitHubProjectRepository } from "./repositories/GitHubProjectRepository";
+import { GitHubProjectSearchRepository } from "./repositories/GitHubProjectSearchRepository";
+import { GitHubProjectTemplateRepository } from "./repositories/GitHubProjectTemplateRepository";
+import { GitHubProjectWorkflowRepository } from "./repositories/GitHubProjectWorkflowRepository";
+import { GitHubPullRequestRepository } from "./repositories/GitHubPullRequestRepository";
 import { GitHubSprintRepository } from "./repositories/GitHubSprintRepository";
 import { GitHubStatusUpdateRepository } from "./repositories/GitHubStatusUpdateRepository";
 import { GitHubSubIssueRepository } from "./repositories/GitHubSubIssueRepository";
 import type { OctokitInstance } from "./types";
 
+/**
+ * The dated REST API version every request is pinned to (verified accepted by
+ * api.github.com). Pinning here, once, keeps behavior independent of GitHub's
+ * default version. GitHub Enterprise Server hosts that predate it must be
+ * configured with a version they support.
+ */
+export const GITHUB_REST_API_VERSION = "2026-03-10";
+
 export interface RepositoryFactoryOptions {
   baseUrl?: string;
-  previews?: string[];
   /**
-   * GitHub App installation credentials. When supplied, the factory
-   * authenticates as the App installation instead of using `token` as a PAT.
-   * A PAT remains the default and documented path.
+   * Repositories (besides the configured default, always allowed) that
+   * `forRepo()` may hand out: `owner/repo` or `owner/*` entries.
    */
-  app?: GitHubAppCredentials;
+  repoAllowList?: RepoAllowList;
 }
 
-/** Credentials for authenticating as a GitHub App installation. */
-export interface GitHubAppCredentials {
-  appId: string | number;
-  privateKey: string;
-  installationId: string | number;
+/** Name of the setting that governs which repositories a call may target. */
+export const REPO_ALLOWLIST_SETTING = "GITHUB_REPO_ALLOWLIST";
+
+/** A call targeted a repository outside the configured allow-list. */
+export class RepoNotAllowedError extends Error {
+  readonly code = "REPO_NOT_ALLOWED";
+  constructor(readonly repo: RepoRef) {
+    super(
+      `Repository ${formatRepoRef(repo)} is not allowed. Add it ('owner/repo' or 'owner/*') to ${REPO_ALLOWLIST_SETTING} to target it.`
+    );
+    this.name = "RepoNotAllowedError";
+  }
 }
 
 export class GitHubRepositoryFactory {
   private readonly octokit: OctokitInstance;
   private readonly errorHandler: GitHubErrorHandler;
   private readonly config: GitHubConfig;
-  private readonly rateLimitManager: RateLimitManager;
+  private readonly executor: GitHubRequestExecutor;
+  private readonly authInfo: Pick<GitHubAuth, "mode" | "source">;
 
-  constructor(token: string, owner: string, repo: string, options: RepositoryFactoryOptions = {}) {
-    this.config = GitHubConfig.create(owner, repo, token);
+  private readonly auth: GitHubAuth;
+  private readonly repoAllowList: RepoAllowList;
+  private readonly scoped = new Map<string, GitHubRepositoryFactory>();
+
+  private constructor(
+    auth: GitHubAuth,
+    owner: string,
+    repo: string,
+    options: RepositoryFactoryOptions,
+    shared?: {
+      octokit: OctokitInstance;
+      executor: GitHubRequestExecutor;
+      errorHandler: GitHubErrorHandler;
+    }
+  ) {
+    this.auth = auth;
+    this.config = GitHubConfig.create(owner, repo);
+    this.repoAllowList = [...(options.repoAllowList ?? []), `${owner}/${repo}`];
+    if (shared) {
+      // A repo-scoped sibling: same client, so the rate-limit budget is shared.
+      this.authInfo = { mode: auth.mode, source: auth.source };
+      this.errorHandler = shared.errorHandler;
+      this.octokit = shared.octokit;
+      this.executor = shared.executor;
+      return;
+    }
+    this.authInfo = { mode: auth.mode, source: auth.source };
     this.errorHandler = new GitHubErrorHandler();
 
-    // GitHub App installation auth when configured, otherwise a PAT. This is
-    // the single Octokit construction site in the codebase, so the branch here
-    // covers every repository the factory hands out.
-    const baseOptions = {
+    // The single Octokit construction site in the codebase. How requests are
+    // authenticated (static token, OAuth user token, App installation) is the
+    // auth object's concern, so this covers every repository the factory hands out.
+    this.octokit = new Octokit({
       baseUrl: options.baseUrl || "https://api.github.com",
-      previews: options.previews || ["inertia-preview"],
-    };
+      ...auth.octokitAuth(),
+    });
+    this.octokit.hook.before("request", (requestOptions) => {
+      requestOptions.headers["x-github-api-version"] = GITHUB_REST_API_VERSION;
+    });
 
-    this.octokit = options.app
-      ? new Octokit({
-          ...baseOptions,
-          authStrategy: createAppAuth,
-          auth: {
-            appId: options.app.appId,
-            privateKey: options.app.privateKey,
-            installationId: options.app.installationId,
-          },
-        })
-      : new Octokit({ ...baseOptions, auth: token });
-
-    this.rateLimitManager = new RateLimitManager(this.octokit as Octokit);
+    this.executor = GitHubRequestExecutor.for(this.octokit);
   }
 
   getErrorHandler(): GitHubErrorHandler {
@@ -72,7 +115,36 @@ export class GitHubRepositoryFactory {
    * Returns the rate limit manager for proactive monitoring and backoff.
    */
   getRateLimitManager(): RateLimitManager {
-    return this.rateLimitManager;
+    return this.executor.rateLimiter;
+  }
+
+  /** How the factory authenticates and where the credential came from. Never secret material. */
+  getAuthInfo(): Pick<GitHubAuth, "mode" | "source"> {
+    return this.authInfo;
+  }
+
+  /**
+   * The factory for `repo`; absent or the configured default returns this
+   * factory. A repository outside the allow-list throws `RepoNotAllowedError`
+   * before any request is made. Siblings share this factory's Octokit (and so
+   * its rate-limit budget) and are memoized per repository.
+   */
+  forRepo(repo?: RepoRef): GitHubRepositoryFactory {
+    if (!repo || sameRepo(repo, this.config)) return this;
+    if (!isRepoAllowed(this.repoAllowList, repo)) throw new RepoNotAllowedError(repo);
+    const key = `${repo.owner}/${repo.repo}`.toLowerCase();
+    let sibling = this.scoped.get(key);
+    if (!sibling) {
+      sibling = new GitHubRepositoryFactory(
+        this.auth,
+        repo.owner,
+        repo.repo,
+        { repoAllowList: this.repoAllowList },
+        { octokit: this.octokit, executor: this.executor, errorHandler: this.errorHandler }
+      );
+      this.scoped.set(key, sibling);
+    }
+    return sibling;
   }
 
   /**
@@ -92,16 +164,13 @@ export class GitHubRepositoryFactory {
   /**
    * Execute a GraphQL query directly
    */
-  public async graphql<T>(query: string, variables: Record<string, any> = {}): Promise<T> {
-    try {
-      return await this.octokit.graphql<T>(query, {
-        ...variables,
-        owner: this.config.owner,
-        repo: this.config.repo,
-      });
-    } catch (error) {
-      throw this.errorHandler.handleError(error, "GraphQL operation");
-    }
+  public async graphql<T>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
+    return this.executor.graphql<T>(
+      this.octokit,
+      query,
+      { owner: this.config.owner, repo: this.config.repo, ...variables },
+      "executing GraphQL operation"
+    );
   }
 
   /**
@@ -133,10 +202,10 @@ export class GitHubRepositoryFactory {
   }
 
   /**
-   * Creates an instance of an Automation Rule Repository
+   * Creates an instance of a Project Workflow Repository
    */
-  createAutomationRuleRepository(): GitHubAutomationRuleRepository {
-    return new GitHubAutomationRuleRepository(this.octokit, this.config);
+  createProjectWorkflowRepository(): GitHubProjectWorkflowRepository {
+    return new GitHubProjectWorkflowRepository(this.octokit, this.config);
   }
 
   /**
@@ -160,6 +229,56 @@ export class GitHubRepositoryFactory {
     return new GitHubStatusUpdateRepository(this.octokit, this.config);
   }
 
+  /** Creates an instance of a Pull Request Repository */
+  createPullRequestRepository(): GitHubPullRequestRepository {
+    return new GitHubPullRequestRepository(this.octokit, this.config);
+  }
+
+  /** Creates an instance of a Label Repository */
+  createLabelRepository(): GitHubLabelRepository {
+    return new GitHubLabelRepository(this.octokit, this.config);
+  }
+
+  /** Creates an instance of an Issue Comment Repository */
+  createIssueCommentRepository(): GitHubIssueCommentRepository {
+    return new GitHubIssueCommentRepository(this.octokit, this.config);
+  }
+
+  /** Creates an instance of a Projects v2 Draft Issue Repository */
+  createDraftIssueRepository(): GitHubDraftIssueRepository {
+    return new GitHubDraftIssueRepository(this.octokit, this.config);
+  }
+
+  /** Creates an instance of a Projects v2 Field Value Repository */
+  createFieldValueRepository(): GitHubFieldValueRepository {
+    return new GitHubFieldValueRepository(this.octokit, this.config);
+  }
+
+  /** Creates an instance of a Project Item Repository (draft conversion, item position) */
+  createProjectItemRepository(): GitHubProjectItemRepository {
+    return new GitHubProjectItemRepository(this.octokit, this.config);
+  }
+
+  /** Creates an instance of a Project Search Repository (issue search, project item listing) */
+  createProjectSearchRepository(): GitHubProjectSearchRepository {
+    return new GitHubProjectSearchRepository(this.octokit, this.config);
+  }
+
+  /** Creates an instance of a Project Template Repository (README, templates) */
+  createProjectTemplateRepository(): GitHubProjectTemplateRepository {
+    return new GitHubProjectTemplateRepository(this.octokit, this.config);
+  }
+
+  /** Creates an instance of a Project Linking Repository (items, repository/team links) */
+  createProjectLinkingRepository(): GitHubProjectLinkingRepository {
+    return new GitHubProjectLinkingRepository(this.octokit, this.config);
+  }
+
+  /** Creates an instance of a Project Analytics Repository (paginated item read for metrics) */
+  createProjectAnalyticsRepository(): GitHubProjectAnalyticsRepository {
+    return new GitHubProjectAnalyticsRepository(this.octokit, this.config);
+  }
+
   /**
    * Creates an instance of any GitHub repository implementation
    * @param RepositoryClass The repository class to instantiate
@@ -171,25 +290,15 @@ export class GitHubRepositoryFactory {
   }
 
   /**
-   * Creates a new factory instance from environment variables
+   * Create the factory for the given credentials. This is the only way to
+   * construct one; resolve credentials with `resolveGitHubAuth()`.
    */
-  static create(
-    env: {
-      GITHUB_TOKEN: string;
-      GITHUB_OWNER: string;
-      GITHUB_REPO: string;
-    },
-    options?: RepositoryFactoryOptions
+  static fromAuth(
+    auth: GitHubAuth,
+    owner: string,
+    repo: string,
+    options: RepositoryFactoryOptions = {}
   ): GitHubRepositoryFactory {
-    if (!env.GITHUB_TOKEN || !env.GITHUB_OWNER || !env.GITHUB_REPO) {
-      throw new Error("Missing required GitHub configuration");
-    }
-
-    return new GitHubRepositoryFactory(
-      env.GITHUB_TOKEN,
-      env.GITHUB_OWNER,
-      env.GITHUB_REPO,
-      options
-    );
+    return new GitHubRepositoryFactory(auth, owner, repo, options);
   }
 }

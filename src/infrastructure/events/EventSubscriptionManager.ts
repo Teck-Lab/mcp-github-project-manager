@@ -6,6 +6,8 @@ import type { ResourceEvent } from "./GitHubWebhookHandler";
 export interface EventFilter {
   resourceType?: ResourceType;
   eventType?: ResourceEvent["type"];
+  /** Fine-grained kind, e.g. `check_run.completed`, `insight.raised`. */
+  kind?: string;
   resourceId?: string;
   tags?: string[];
   source?: ResourceEvent["source"];
@@ -15,13 +17,13 @@ export interface EventSubscription {
   id: string;
   clientId: string;
   filters: EventFilter[];
-  transport: "sse" | "webhook" | "internal";
-  endpoint?: string;
+  /** `sse`: pushed to the client's /events/stream connection (matched by clientId). `internal`: in-process only. */
+  transport: "sse" | "internal";
   lastEventId?: string;
   createdAt: string;
   expiresAt?: string;
   active: boolean;
-  metadata?: Record<string, any>;
+  metadata?: Record<string, unknown>;
 }
 
 export interface SubscriptionStats {
@@ -31,12 +33,23 @@ export interface SubscriptionStats {
   subscriptionsByResourceType: Record<string, number>;
 }
 
+function addToSetIndex<K>(index: Map<K, Set<string>>, key: K, id: string): void {
+  const ids = index.get(key);
+  if (ids) {
+    ids.add(id);
+  } else {
+    index.set(key, new Set([id]));
+  }
+}
+
 export class EventSubscriptionManager extends EventEmitter {
   private readonly logger: ILogger;
   private subscriptions = new Map<string, EventSubscription>();
   private clientSubscriptions = new Map<string, Set<string>>();
   private resourceTypeIndex = new Map<ResourceType, Set<string>>();
   private eventTypeIndex = new Map<ResourceEvent["type"], Set<string>>();
+  /** Subscriptions with a filter the type indices cannot narrow (kind/id/source/tag only, or none). */
+  private unindexedSubscriptions = new Set<string>();
 
   constructor(logger?: ILogger) {
     super();
@@ -61,10 +74,7 @@ export class EventSubscriptionManager extends EventEmitter {
     this.subscriptions.set(subscriptionId, fullSubscription);
 
     // Index by client
-    if (!this.clientSubscriptions.has(subscription.clientId)) {
-      this.clientSubscriptions.set(subscription.clientId, new Set());
-    }
-    this.clientSubscriptions.get(subscription.clientId)!.add(subscriptionId);
+    addToSetIndex(this.clientSubscriptions, subscription.clientId, subscriptionId);
 
     // Index by resource types and event types in filters
     this.indexSubscription(subscriptionId, fullSubscription);
@@ -207,6 +217,11 @@ export class EventSubscriptionManager extends EventEmitter {
       });
     }
 
+    // Subscriptions the indices cannot narrow are always candidates
+    for (const id of this.unindexedSubscriptions) {
+      potentialMatches.add(id);
+    }
+
     // If no index matches, check all subscriptions (for subscriptions with no filters)
     if (potentialMatches.size === 0) {
       this.subscriptions.forEach((_, id) => {
@@ -308,21 +323,21 @@ export class EventSubscriptionManager extends EventEmitter {
    * Index subscription for efficient lookup
    */
   private indexSubscription(subscriptionId: string, subscription: EventSubscription): void {
+    if (
+      subscription.filters.length === 0 ||
+      subscription.filters.some((f) => !f.resourceType && !f.eventType)
+    ) {
+      this.unindexedSubscriptions.add(subscriptionId);
+    }
     for (const filter of subscription.filters) {
       // Index by resource type
       if (filter.resourceType) {
-        if (!this.resourceTypeIndex.has(filter.resourceType)) {
-          this.resourceTypeIndex.set(filter.resourceType, new Set());
-        }
-        this.resourceTypeIndex.get(filter.resourceType)!.add(subscriptionId);
+        addToSetIndex(this.resourceTypeIndex, filter.resourceType, subscriptionId);
       }
 
       // Index by event type
       if (filter.eventType) {
-        if (!this.eventTypeIndex.has(filter.eventType)) {
-          this.eventTypeIndex.set(filter.eventType, new Set());
-        }
-        this.eventTypeIndex.get(filter.eventType)!.add(subscriptionId);
+        addToSetIndex(this.eventTypeIndex, filter.eventType, subscriptionId);
       }
     }
   }
@@ -331,6 +346,7 @@ export class EventSubscriptionManager extends EventEmitter {
    * Remove subscription from indices
    */
   private removeFromIndices(subscriptionId: string, subscription: EventSubscription): void {
+    this.unindexedSubscriptions.delete(subscriptionId);
     for (const filter of subscription.filters) {
       // Remove from resource type index
       if (filter.resourceType) {
@@ -383,6 +399,11 @@ export class EventSubscriptionManager extends EventEmitter {
       return false;
     }
 
+    // Check fine-grained kind
+    if (filter.kind && filter.kind !== event.kind) {
+      return false;
+    }
+
     // Check resource ID
     if (filter.resourceId && filter.resourceId !== event.resourceId) {
       return false;
@@ -395,7 +416,8 @@ export class EventSubscriptionManager extends EventEmitter {
 
     // Check tags (if event has metadata with tags)
     if (filter.tags && filter.tags.length > 0) {
-      const eventTags = event.metadata?.tags || [];
+      const metadataTags = event.metadata?.tags;
+      const eventTags: unknown[] = Array.isArray(metadataTags) ? metadataTags : [];
       const hasMatchingTag = filter.tags.some((tag) => eventTags.includes(tag));
       if (!hasMatchingTag) {
         return false;
@@ -415,10 +437,12 @@ export class EventSubscriptionManager extends EventEmitter {
 
     for (const subscription of subscriptions) {
       const transport = subscription.transport;
-      if (!grouped.has(transport)) {
-        grouped.set(transport, []);
+      const group = grouped.get(transport);
+      if (group) {
+        group.push(subscription);
+      } else {
+        grouped.set(transport, [subscription]);
       }
-      grouped.get(transport)!.push(subscription);
     }
 
     return grouped;
@@ -435,9 +459,6 @@ export class EventSubscriptionManager extends EventEmitter {
     switch (transport) {
       case "sse":
         this.emit("sseEvent", { subscriptions, event });
-        break;
-      case "webhook":
-        this.emit("webhookEvent", { subscriptions, event });
         break;
       case "internal":
         this.emit("internalEvent", { subscriptions, event });

@@ -9,23 +9,30 @@
  * Falls back to keyword/label matching when AI unavailable.
  */
 
-import { openai } from "@ai-sdk/openai";
-import { cosineSimilarity, embed, embedMany, generateObject } from "ai";
+import { cosineSimilarity, type EmbeddingModel, embed, embedMany, Output } from "ai";
 import { z } from "zod";
-import { EmbeddingCache } from "../../cache/EmbeddingCache.js";
-import type { ConfidenceFactors, SectionConfidence } from "../../domain/ai-types.js";
+import { EmbeddingCache } from "../../cache/EmbeddingCache";
+import type { ConfidenceFactors, SectionConfidence } from "../../domain/ai-types";
 import type {
   DependencySubType,
   IssueInput,
   IssueRelationship,
   RelatedIssueLinkingConfig,
   RelatedIssueResult,
-} from "../../domain/issue-intelligence-types.js";
+} from "../../domain/issue-intelligence-types";
 import { type ILogger, Logger } from "../../infrastructure/logger";
 import { InputSanitizer } from "../utils/InputSanitizer";
-import { AIServiceFactory } from "./AIServiceFactory.js";
-import { calculateWeightedScore, getConfidenceTier } from "./ConfidenceScorer.js";
-import { RELATED_ISSUE_SYSTEM_PROMPT } from "./prompts/IssueIntelligencePrompts.js";
+import { AIServiceFactory } from "./AIServiceFactory";
+import { calculateWeightedScore, getConfidenceTier } from "./ConfidenceScorer";
+import {
+  type AIResponseMeta,
+  currentRecorder,
+  markDegraded,
+  trackedGenerateText,
+  withAIMeta,
+} from "./context/response-meta";
+import { defaultPromptRegistry } from "./prompts";
+import { ISSUE_PROMPT_IDS } from "./prompts/IssueIntelligencePrompts";
 
 // ============================================================================
 // Constants
@@ -102,6 +109,17 @@ const AIDependencySchema = z.object({
 // RelatedIssueLinkingService
 // ============================================================================
 
+export interface FindRelatedParams {
+  issueId: string;
+  issueTitle: string;
+  issueDescription: string;
+  issueLabels?: string[];
+  repositoryIssues: IssueInput[];
+}
+
+/** Related issues with the response metadata (`meta.degraded` is true when a strategy could not run). */
+export type GroundedRelatedIssueResult = RelatedIssueResult & { meta: AIResponseMeta };
+
 /**
  * Service for detecting relationships between issues.
  *
@@ -144,13 +162,12 @@ export class RelatedIssueLinkingService {
    * @param params - Source issue and repository context
    * @returns Related issues with relationship types and confidence
    */
-  async findRelatedIssues(params: {
-    issueId: string;
-    issueTitle: string;
-    issueDescription: string;
-    issueLabels?: string[];
-    repositoryIssues: IssueInput[];
-  }): Promise<RelatedIssueResult> {
+  async findRelatedIssues(params: FindRelatedParams): Promise<GroundedRelatedIssueResult> {
+    const { value, meta } = await withAIMeta(() => this.runLinking(params));
+    return { ...value, meta };
+  }
+
+  private async runLinking(params: FindRelatedParams): Promise<RelatedIssueResult> {
     const { issueId, issueTitle, issueDescription, issueLabels = [], repositoryIssues } = params;
 
     // Filter out the source issue
@@ -175,6 +192,9 @@ export class RelatedIssueLinkingService {
         allRelationships.push(...semanticRelations);
       } catch (error) {
         this.logger.error("[RelatedIssueLinking] Semantic analysis failed", error);
+        markDegraded(
+          `semantic similarity unavailable (${error instanceof Error ? error.message : String(error)}): other strategies only`
+        );
         // Continue with other strategies
       }
     }
@@ -237,7 +257,7 @@ export class RelatedIssueLinkingService {
     // Get embedding for source issue
     const sourceText = `${InputSanitizer.sanitizeIssueContent(sourceTitle)}\n\n${InputSanitizer.sanitizeIssueContent(sourceDescription || "")}`;
     const { embedding: sourceEmbedding } = await embed({
-      model: openai.embedding("text-embedding-3-small"),
+      model: this.requireEmbeddingModel(),
       value: sourceText,
     });
 
@@ -268,6 +288,14 @@ export class RelatedIssueLinkingService {
     return relationships;
   }
 
+  /** Embedding model resolved at call time; throws (logged, strategy skipped) without a key. */
+  private requireEmbeddingModel(): EmbeddingModel {
+    const model = this.aiFactory.getEmbeddingModel();
+    if (!model) throw new Error("No embedding API key configured");
+    currentRecorder()?.recordModel(model);
+    return model;
+  }
+
   /**
    * Get or compute embeddings for candidate issues.
    */
@@ -294,7 +322,7 @@ export class RelatedIssueLinkingService {
     // Batch compute uncached
     if (uncachedTexts.length > 0) {
       const { embeddings } = await embedMany({
-        model: openai.embedding("text-embedding-3-small"),
+        model: this.requireEmbeddingModel(),
         values: uncachedTexts,
       });
 
@@ -421,6 +449,7 @@ export class RelatedIssueLinkingService {
     const model = this.aiFactory.getModel("main") || this.aiFactory.getBestAvailableModel();
     if (!model) {
       // AI unavailable
+      markDegraded("no AI model configured: AI dependency analysis skipped");
       return [];
     }
 
@@ -428,18 +457,18 @@ export class RelatedIssueLinkingService {
       // Limit candidates to prevent token overflow
       const limitedCandidates = candidateIssues.slice(0, 20);
 
-      const result = await generateObject({
+      const result = await trackedGenerateText({
         model,
-        system: RELATED_ISSUE_SYSTEM_PROMPT,
+        instructions: defaultPromptRegistry.render(ISSUE_PROMPT_IDS.relatedSystem),
         prompt: this.formatDependencyAnalysisPrompt(sourceIssue, limitedCandidates),
-        schema: AIDependencySchema,
+        output: Output.object({ schema: AIDependencySchema }),
         temperature: 0.3,
       });
 
       // Convert AI result to IssueRelationship[]
       const relationships: IssueRelationship[] = [];
 
-      for (const rel of result.object.relationships) {
+      for (const rel of result.output.relationships) {
         if (rel.confidence < 0.5) continue;
 
         const candidate = candidateIssues.find((c) => c.id === rel.targetIssueId);

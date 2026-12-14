@@ -1,0 +1,193 @@
+import nock from "nock";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type Mock,
+  vi,
+} from "vitest";
+import type { EventStore } from "../../../../infrastructure/events/EventStore";
+import type { EventSubscriptionManager } from "../../../../infrastructure/events/EventSubscriptionManager";
+import type { GitHubWebhookHandler } from "../../../../infrastructure/events/GitHubWebhookHandler";
+import { RejectAllAuthenticator } from "../../../../infrastructure/http/auth/createInboundAuthenticator";
+import { HttpServer, type HttpServerOptions } from "../../../../infrastructure/http/HttpServer";
+import type { ILogger } from "../../../../infrastructure/logger/index";
+import type { SecurityAuditLog } from "../../../../infrastructure/observability/SecurityAuditLog";
+
+// Small, exact rate limit so a handful of loopback requests trips the limiter.
+vi.mock("../../../../env", async () => {
+  const actual = await vi.importActual<Record<string, unknown>>("../../../../env");
+  return {
+    ...actual,
+    HTTP_RATE_LIMIT: 3,
+    HTTP_RATE_WINDOW_MS: 60000,
+  };
+});
+
+describe("HttpServer hardening", () => {
+  let logger: ILogger;
+  let record: Mock;
+  let started: HttpServer[];
+
+  // The global setup blocks network I/O via nock; these tests drive real
+  // loopback servers, so allow loopback only.
+  beforeAll(() => {
+    nock.enableNetConnect((host) => host.startsWith("127.0.0.1:") || host.startsWith("localhost:"));
+  });
+
+  afterAll(() => {
+    nock.disableNetConnect();
+  });
+
+  beforeEach(() => {
+    logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    record = vi.fn();
+    started = [];
+  });
+
+  afterEach(async () => {
+    for (const server of started) await server.stop();
+  });
+
+  function build(options: Partial<HttpServerOptions> = {}): HttpServer {
+    const webhookHandler = {};
+    const subscriptionManager = { on: vi.fn(), getStats: vi.fn(() => ({ totalSubscriptions: 0 })) };
+    const eventStore = { getStats: vi.fn(async () => ({ totalEvents: 0 })) };
+    return new HttpServer(
+      webhookHandler as unknown as GitHubWebhookHandler,
+      subscriptionManager as unknown as EventSubscriptionManager,
+      eventStore as unknown as EventStore,
+      {
+        port: 0,
+        enableSSE: false,
+        trustedProxies: [],
+        allowedOrigins: "",
+        credentialsConfigured: false,
+        ...options,
+      },
+      logger,
+      { record } as unknown as SecurityAuditLog,
+      new RejectAllAuthenticator()
+    );
+  }
+
+  async function start(options: Partial<HttpServerOptions> = {}): Promise<string> {
+    const server = build(options);
+    await server.start();
+    started.push(server);
+    return `http://127.0.0.1:${server.getStatus().port}`;
+  }
+
+  /** Issue sequential /health requests, each with its own X-Forwarded-For. */
+  async function statuses(url: string, forwardedFor: Array<string | undefined>): Promise<number[]> {
+    const out: number[] = [];
+    for (const xff of forwardedFor) {
+      const res = await fetch(`${url}/health`, {
+        headers: xff === undefined ? {} : { "X-Forwarded-For": xff },
+      });
+      await res.arrayBuffer();
+      out.push(res.status);
+    }
+    return out;
+  }
+
+  function rateLimitSources(): string[] {
+    return record.mock.calls
+      .map(([entry]) => entry as { type: string; source: string })
+      .filter((entry) => entry.type === "rate_limit_exceeded")
+      .map((entry) => entry.source);
+  }
+
+  describe("client address for rate limiting", () => {
+    it("ignores a rotating X-Forwarded-For by default (cannot evade the throttle)", async () => {
+      const url = await start();
+
+      const result = await statuses(url, ["1.1.1.1", "2.2.2.2", "3.3.3.3", "4.4.4.4", "5.5.5.5"]);
+
+      expect(result).toEqual([200, 200, 200, 429, 429]);
+      // Audit records the socket peer, not the header.
+      expect(rateLimitSources()).toEqual(["127.0.0.1", "127.0.0.1"]);
+    });
+
+    it("buckets by the right-most non-proxy X-Forwarded-For entry when the peer is a trusted proxy", async () => {
+      const url = await start({ trustedProxies: ["127.0.0.1", "10.0.0.7"] });
+
+      // Left-most entries are client-controlled and rotate; the right-most entry
+      // that is not itself a trusted proxy is the bucket key.
+      const sameClient = await statuses(url, [
+        "9.9.9.1, 203.0.113.5, 10.0.0.7",
+        "9.9.9.2, 203.0.113.5, 10.0.0.7",
+        "9.9.9.3, 203.0.113.5, 10.0.0.7",
+        "9.9.9.4, 203.0.113.5, 10.0.0.7",
+      ]);
+      expect(sameClient).toEqual([200, 200, 200, 429]);
+      expect(rateLimitSources()).toEqual(["203.0.113.5"]);
+
+      // A different right-most client address is a different bucket.
+      expect(await statuses(url, ["9.9.9.1, 203.0.113.6, 10.0.0.7"])).toEqual([200]);
+    });
+
+    it("falls back to the socket peer when a trusted proxy sent no header", async () => {
+      const url = await start({ trustedProxies: ["127.0.0.1"] });
+
+      expect(await statuses(url, [undefined, undefined, undefined, undefined])).toEqual([
+        200, 200, 200, 429,
+      ]);
+      expect(rateLimitSources()).toEqual(["127.0.0.1"]);
+    });
+  });
+
+  describe("HTTP_ALLOWED_ORIGINS wildcard", () => {
+    it("refuses '*' when inbound auth is configured", () => {
+      expect(() => build({ allowedOrigins: "*", credentialsConfigured: true })).toThrow(
+        /HTTP_ALLOWED_ORIGINS="\*" is not allowed/
+      );
+    });
+
+    it("allows '*' without credentials (dev mode), warns, and reflects '*'", async () => {
+      const url = await start({ allowedOrigins: "*", credentialsConfigured: false });
+
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('HTTP_ALLOWED_ORIGINS="*"'));
+      const res = await fetch(`${url}/health`, { headers: { Origin: "https://anywhere.example" } });
+      await res.arrayBuffer();
+      expect(res.status).toBe(200);
+      expect(res.headers.get("access-control-allow-origin")).toBe("*");
+    });
+
+    it("does not warn for an exact-origin allowlist and keeps its behaviour", async () => {
+      const url = await start({
+        allowedOrigins: "https://app.example, https://admin.example",
+        credentialsConfigured: true,
+      });
+      expect(logger.warn).not.toHaveBeenCalled();
+
+      const allowed = await fetch(`${url}/health`, {
+        headers: { Origin: "https://admin.example" },
+      });
+      await allowed.arrayBuffer();
+      expect(allowed.headers.get("access-control-allow-origin")).toBe("https://admin.example");
+      expect(allowed.headers.get("vary")).toBe("Origin");
+
+      const denied = await fetch(`${url}/health`, { headers: { Origin: "https://evil.example" } });
+      await denied.arrayBuffer();
+      expect(denied.headers.get("access-control-allow-origin")).toBeNull();
+      expect(record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "cors_origin_rejected",
+          details: { origin: "https://evil.example" },
+        })
+      );
+    });
+
+    it("sends no CORS headers when no origins are configured", async () => {
+      const url = await start({ allowedOrigins: "" });
+      const res = await fetch(`${url}/health`, { headers: { Origin: "https://app.example" } });
+      await res.arrayBuffer();
+      expect(res.headers.get("access-control-allow-origin")).toBeNull();
+    });
+  });
+});

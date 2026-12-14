@@ -1,16 +1,23 @@
 import { z } from "zod";
+import type {
+  FeatureAdditionRequest,
+  FeatureExpansionResult,
+  PRDDocument,
+  ProjectFeatureRoadmap,
+  TaskLifecycleState,
+} from "../../../domain/ai-types.js";
 import type { MCPResponse } from "../../../domain/mcp-types.js";
 import { FeatureManagementService } from "../../../services/FeatureManagementService.js";
+import { logger, redactSecretPatterns } from "../../logger/index.js";
 import { ANNOTATION_PATTERNS } from "../annotations/tool-annotations.js";
 import { AddFeatureOutputSchema } from "../schemas/ai-schemas.js";
 import { ToolResultFormatter } from "../ToolResultFormatter.js";
-import type { ToolDefinition, ToolSchema } from "../ToolValidator.js";
+import { type ToolDefinition, type ToolSchema, ToolValidator } from "../ToolValidator.js";
 
 // Schema for add_feature tool
 const addFeatureSchema = z.object({
   featureIdea: z.string().min(10).describe("The feature idea or title"),
   description: z.string().min(20).describe("Detailed description of the feature"),
-  targetPRD: z.string().optional().describe("ID of the PRD to add the feature to"),
   targetProject: z.string().optional().describe("GitHub project ID to add tasks to"),
   businessJustification: z.string().optional().describe("Business justification for the feature"),
   targetUsers: z.array(z.string()).optional().describe("Target user groups for this feature"),
@@ -34,18 +41,22 @@ export type AddFeatureArgs = z.infer<typeof addFeatureSchema>;
 /**
  * Implementation function for add_feature tool
  */
-async function executeAddFeature(args: AddFeatureArgs): Promise<MCPResponse> {
+async function executeAddFeature(rawArgs: unknown): Promise<MCPResponse> {
+  const args = ToolValidator.validate(
+    "add_feature",
+    rawArgs,
+    addFeatureSchema as unknown as ToolSchema<AddFeatureArgs>
+  );
   const featureService = new FeatureManagementService();
 
   try {
-    // For now, we'll create a simplified implementation
-    // In a full implementation, you'd integrate with ResourceManager
+    // PRDs are not persisted anywhere (no PRD store exists), so there is no PRD to
+    // look up or update: the feature is analysed, expanded and tracked on its own.
 
     // Create complete feature lifecycle
     const result = await featureService.createCompleteFeatureLifecycle({
       featureIdea: args.featureIdea,
       description: args.description,
-      targetPRD: undefined, // Would get from ResourceManager
       targetProject: args.targetProject,
       requestedBy: args.requestedBy,
       businessJustification: args.businessJustification,
@@ -58,22 +69,56 @@ async function executeAddFeature(args: AddFeatureArgs): Promise<MCPResponse> {
     return ToolResultFormatter.formatSuccess("add_feature", {
       summary,
       featureRequest: result.featureRequest,
-      tasksCreated: result.expansionResult?.tasks.length || 0,
+      // The expansion is an in-memory plan: nothing is written to GitHub here.
+      // Use ai_generate materialize_tasks to turn the planned tasks into issues.
+      tasksPlanned: result.expansionResult?.tasks.length || 0,
+      issuesCreated: 0,
       estimatedEffort: result.expansionResult?.estimatedEffort || 0,
     });
   } catch (error) {
-    process.stderr.write(`Error in add_feature tool: ${error}\n`);
-    return ToolResultFormatter.formatSuccess("add_feature", {
-      error: `Failed to add feature: ${error instanceof Error ? error.message : "Unknown error"}`,
-      success: false,
-    });
+    logger.error(`Error in add_feature tool: ${error}`);
+    // A failed call is an error result, never a success carrying an error:
+    // the dispatcher maps a throw to `isError: true`.
+    const message = redactSecretPatterns(error instanceof Error ? error.message : "Unknown error");
+    if (isAIUnavailable(message)) {
+      throw new Error(
+        `add_feature needs an AI provider and none is available (${message}). ` +
+          "Set one of ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY, PERPLEXITY_API_KEY or " +
+          "GOOGLE_VERTEX_PROJECT and restart the server."
+      );
+    }
+    throw new Error(`Failed to add feature: ${message}`);
   }
+}
+
+function isAIUnavailable(message: string): boolean {
+  return (
+    message.includes("AI service is not available") ||
+    message.includes("API key") ||
+    message.includes("provider")
+  );
+}
+
+/** Subset of the feature lifecycle result consumed by the summary formatter. */
+interface FeatureAdditionSummaryInput {
+  featureRequest: FeatureAdditionRequest;
+  analysis?: {
+    recommendation: string;
+    priority: string;
+    complexity: number;
+    estimatedEffort: number;
+    risks: string[];
+  };
+  updatedPRD?: PRDDocument;
+  expansionResult?: FeatureExpansionResult;
+  lifecycleStates?: TaskLifecycleState[];
+  roadmapUpdate?: ProjectFeatureRoadmap;
 }
 
 /**
  * Helper function to format feature addition summary
  */
-function formatFeatureAdditionSummary(result: any): string {
+function formatFeatureAdditionSummary(result: FeatureAdditionSummaryInput): string {
   const sections = [
     "# Feature Addition Complete",
     "",
@@ -127,10 +172,13 @@ function formatFeatureAdditionSummary(result: any): string {
     );
 
     // Task summary by priority
-    const tasksByPriority = result.expansionResult.tasks.reduce((acc: any, task: any) => {
-      acc[task.priority] = (acc[task.priority] || 0) + 1;
-      return acc;
-    }, {});
+    const tasksByPriority = result.expansionResult.tasks.reduce<Record<string, number>>(
+      (acc, task) => {
+        acc[task.priority] = (acc[task.priority] || 0) + 1;
+        return acc;
+      },
+      {}
+    );
 
     sections.push(
       "**Tasks by Priority:**",
@@ -142,14 +190,14 @@ function formatFeatureAdditionSummary(result: any): string {
 
     // High-priority tasks
     const highPriorityTasks = result.expansionResult.tasks
-      .filter((task: any) => task.priority === "critical" || task.priority === "high")
+      .filter((task) => task.priority === "critical" || task.priority === "high")
       .slice(0, 5);
 
     if (highPriorityTasks.length > 0) {
       sections.push(
         "**High-Priority Tasks:**",
         ...highPriorityTasks.map(
-          (task: any) => `- ${task.title} (${task.complexity}/10, ${task.estimatedHours}h)`
+          (task) => `- ${task.title} (${task.complexity}/10, ${task.estimatedHours}h)`
         ),
         ""
       );

@@ -1,8 +1,14 @@
-import type { WorkProduct } from "../../domain/agent-orchestration-types";
+import type { TaskRefusalCode, WorkProduct } from "../../domain/agent-orchestration-types";
 import { AGENT_FIELDS } from "../../domain/agent-orchestration-types";
+import { defaultOpsPolicyDocument, type OpsPolicyProvider } from "../../domain/policy";
+import type { AgentStore } from "../../infrastructure/agent/AgentStore";
 import type { WorkProductStore } from "../../infrastructure/agent/WorkProductStore";
 import type { GitHubRepositoryFactory } from "../../infrastructure/github/GitHubRepositoryFactory";
+import { projectFieldUnionSelection } from "../../infrastructure/github/project-field-fragments";
 import { safeCall } from "../utils/safeCall";
+import { claimantChain } from "./AgentHeartbeatResolver";
+import { checkPrLinksIssue } from "./PrLinkage";
+import { invalidTaskId, parseTaskId } from "./task-id";
 
 // ---------------------------------------------------------------------------
 // GraphQL helpers
@@ -42,6 +48,12 @@ interface ProjectItemNode {
   };
 }
 
+/** The ISO claim time stored in the item's `agent_claimed_at` text field, if it is set. */
+function claimedAtOf(item: ProjectItemNode): string | undefined {
+  const value = item.fieldValues.nodes.find((n) => n.field?.name === AGENT_FIELDS.CLAIMED_AT)?.text;
+  return value && !Number.isNaN(new Date(value).getTime()) ? value : undefined;
+}
+
 interface FindProjectItemResponse {
   repository: {
     issue: {
@@ -58,8 +70,7 @@ const LIST_FIELDS_QUERY = `
       ... on ProjectV2 {
         fields(first: 50) {
           nodes {
-            ... on ProjectV2Field { id name dataType }
-            ... on ProjectV2SingleSelectField { id name dataType options { id name } }
+            ${projectFieldUnionSelection({ singleSelect: "options { id name }" })}
           }
         }
       }
@@ -104,53 +115,114 @@ const UPDATE_NUMBER_FIELD = `
   }
 `;
 
-const UPDATE_SELECT_FIELD = `
-  mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $value: String!) {
-    updateProjectV2ItemFieldValue(input: {
-      projectId: $projectId
-      itemId: $itemId
-      fieldId: $fieldId
-      value: { singleSelectOptionId: $value }
-    }) { projectV2Item { id } }
-  }
-`;
-
 // ---------------------------------------------------------------------------
 // Service
 // ---------------------------------------------------------------------------
 
+/** Outcome of a submission: stored, or refused with a stable code and what to do about it. */
+export type SubmitWorkProductResult =
+  | { success: true; product: WorkProduct; warnings?: string[] }
+  | { success: false; code: TaskRefusalCode; message: string };
+
 /**
  * Manages work product submissions and queries.
  *
- * When a product is submitted the service persists it via WorkProductStore
- * and — when a project item exists — updates the issue's project fields
- * (agent_work_branch, agent_pr_number, agent_status → 'review').
+ * Only the agent holding the task (or one of its subagents) may submit for it.
+ * When the work-loop policy requires a linked PR, the product must name a PR
+ * that exists and closes the issue. A stored product also writes the issue's
+ * `agent_work_branch` and `agent_pr_number` on the board; it does not move the
+ * task into review — `submit_for_review` does.
  */
 export class WorkProductService {
   private readonly factory: GitHubRepositoryFactory;
   private readonly workProductStore: WorkProductStore;
 
-  constructor(factory: GitHubRepositoryFactory, workProductStore: WorkProductStore) {
+  private readonly agents: Pick<AgentStore, "listAgents">;
+  private readonly policy: OpsPolicyProvider;
+
+  constructor(
+    factory: GitHubRepositoryFactory,
+    workProductStore: WorkProductStore,
+    agents: Pick<AgentStore, "listAgents">,
+    policy?: OpsPolicyProvider
+  ) {
     this.factory = factory;
     this.workProductStore = workProductStore;
+    this.agents = agents;
+    this.policy = policy ?? { get: async () => defaultOpsPolicyDocument(new Date()) };
   }
 
-  /** Submit a work product and update project fields. */
-  async submitWorkProduct(product: WorkProduct): Promise<void> {
+  /** Submit a work product: check the holder and the PR link, store it, update project fields. */
+  async submitWorkProduct(product: WorkProduct): Promise<SubmitWorkProductResult> {
     return safeCall(async () => {
-      // Parse issueNumber from taskId (expected format: issue number as string)
-      const issueNumber = parseInt(product.taskId, 10);
-      if (Number.isNaN(issueNumber)) {
-        throw new Error(`Invalid taskId — expected issue number, got: ${product.taskId}`);
+      const issueNumber = parseTaskId(product.taskId);
+      if (issueNumber === undefined) return invalidTaskId(product.taskId);
+
+      const registry = await this.agents.listAgents();
+      const byId = new Map(registry.map((a) => [a.id, a]));
+      const submitter = byId.get(product.agentId);
+      if (!submitter) {
+        return {
+          success: false,
+          code: "AGENT_NOT_FOUND",
+          message: `Agent not found: ${product.agentId}`,
+        };
+      }
+      const holdsIt = claimantChain(submitter, byId).some(
+        (id) => byId.get(id)?.currentTaskId === product.taskId
+      );
+      if (!holdsIt) {
+        return {
+          success: false,
+          code: "NOT_TASK_OWNER",
+          message:
+            `Agent ${product.agentId} does not hold task ${product.taskId}` +
+            `${submitter.currentTaskId ? ` (it holds ${submitter.currentTaskId})` : " (it holds no task)"}: ` +
+            `only the agent working on a task submits its work product.`,
+        };
       }
 
-      // Persist the work product
-      await this.workProductStore.submit(issueNumber, product);
+      const { workLoop } = await this.policy.get();
+      let prUrl = product.prUrl;
+      if (workLoop.requireLinkedPr) {
+        if (product.prNumber === undefined) {
+          return {
+            success: false,
+            code: "PR_REQUIRED",
+            message:
+              `The work-loop policy requires a linked pull request: open a PR that closes #${issueNumber} and submit its number as prNumber. ` +
+              `noPrReason is accepted only when the policy has requireLinkedPr turned off.`,
+          };
+        }
+        const link = await checkPrLinksIssue(this.factory, issueNumber, product.prNumber);
+        if (!link.ok) return { success: false, code: link.code, message: link.message };
+        prUrl = link.prUrl;
+      }
 
-      // Best-effort: update project fields if the issue is in a project
-      await this.updateProjectFields(issueNumber, product).catch(() => {
-        // Non-fatal — the work product is already persisted
-      });
+      // Best-effort: locate the claimed project item. Its agent_claimed_at is
+      // the only surviving record of the claim time (it is cleared on
+      // completion), so stamp it on the product for cycle-time metrics.
+      const item = await this.findProjectItem(issueNumber).catch(() => undefined);
+      const claimedAt = item ? claimedAtOf(item) : undefined;
+      const stamped: WorkProduct = {
+        ...product,
+        ...(prUrl ? { prUrl } : {}),
+        ...(claimedAt && !product.claimedAt ? { claimedAt } : {}),
+      };
+
+      // Persist the work product
+      await this.workProductStore.submit(issueNumber, stamped);
+
+      // The product is stored; a board field that could not be written is reported, not hidden.
+      const warnings: string[] = [];
+      if (item) {
+        await this.updateProjectFields(item, stamped).catch((error) => {
+          warnings.push(
+            `Work product stored, but the board fields (agent_work_branch, agent_pr_number) of #${issueNumber} could not be written: ${error instanceof Error ? error.message : String(error)}`
+          );
+        });
+      }
+      return { success: true, product: stamped, ...(warnings.length > 0 ? { warnings } : {}) };
     });
   }
 
@@ -195,21 +267,19 @@ export class WorkProductService {
   // Private helpers
   // -----------------------------------------------------------------------
 
-  /** Update agent_work_branch, agent_pr_number, agent_status on the project item. */
-  private async updateProjectFields(issueNumber: number, product: WorkProduct): Promise<void> {
+  /** The first project item of an issue, with its text/number field values. */
+  private async findProjectItem(issueNumber: number): Promise<ProjectItemNode | undefined> {
     const config = this.factory.getConfig();
-
-    // Find the project item for this issue
     const itemResp = await this.factory.graphql<FindProjectItemResponse>(FIND_PROJECT_ITEM_QUERY, {
       owner: config.owner,
       repo: config.repo,
       issueNumber,
     });
+    return itemResp.repository.issue?.projectItems.nodes[0];
+  }
 
-    const items = itemResp.repository.issue?.projectItems.nodes;
-    if (!items || items.length === 0) return;
-
-    const item = items[0]!;
+  /** Update agent_work_branch and agent_pr_number on the project item. */
+  private async updateProjectFields(item: ProjectItemNode, product: WorkProduct): Promise<void> {
     const projectId = item.project.id;
     const itemId = item.id;
 
@@ -243,20 +313,6 @@ export class WorkProductService {
           itemId,
           fieldId: prField.id,
           value: product.prNumber,
-        });
-      }
-    }
-
-    // Update status to 'review'
-    const statusField = fieldMap.get(AGENT_FIELDS.STATUS);
-    if (statusField?.options) {
-      const reviewOption = statusField.options.find((o) => o.name === "review");
-      if (reviewOption) {
-        await this.factory.graphql(UPDATE_SELECT_FIELD, {
-          projectId,
-          itemId,
-          fieldId: statusField.id,
-          value: reviewOption.id,
         });
       }
     }

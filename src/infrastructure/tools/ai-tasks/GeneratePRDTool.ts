@@ -1,11 +1,12 @@
 import { z } from "zod";
+import { type PRDDocument, TaskPriority } from "../../../domain/ai-types.js";
 import type { MCPResponse } from "../../../domain/mcp-types.js";
 import { PRDGenerationService } from "../../../services/PRDGenerationService.js";
-import { Logger } from "../../logger/index.js";
+import { Logger, redactSecretPatterns } from "../../logger/index.js";
 import { ANNOTATION_PATTERNS } from "../annotations/tool-annotations.js";
 import { PRDOutputSchema } from "../schemas/ai-schemas.js";
 import { ToolResultFormatter } from "../ToolResultFormatter.js";
-import type { ToolDefinition, ToolSchema } from "../ToolValidator.js";
+import { type ToolDefinition, type ToolSchema, ToolValidator } from "../ToolValidator.js";
 
 const logger = Logger.getInstance();
 
@@ -36,7 +37,12 @@ export type GeneratePRDArgs = z.infer<typeof generatePRDSchema>;
 /**
  * Implementation function for generate_prd tool
  */
-async function executeGeneratePRD(args: GeneratePRDArgs): Promise<MCPResponse> {
+async function executeGeneratePRD(rawArgs: unknown): Promise<MCPResponse> {
+  const args = ToolValidator.validate(
+    "generate_prd",
+    rawArgs,
+    generatePRDSchema as unknown as ToolSchema<GeneratePRDArgs>
+  );
   const prdService = new PRDGenerationService();
 
   try {
@@ -68,19 +74,22 @@ async function executeGeneratePRD(args: GeneratePRDArgs): Promise<MCPResponse> {
     logger.error(`Error in generate_prd tool: ${error}`);
 
     // Check if this is an AI availability error
-    const errorMessage = error instanceof Error ? error.message : "Unknown error";
+    const errorMessage = redactSecretPatterns(
+      error instanceof Error ? error.message : "Unknown error"
+    );
     const isAIUnavailable =
       errorMessage.includes("AI service is not available") ||
       errorMessage.includes("API key") ||
       errorMessage.includes("provider");
 
     if (isAIUnavailable) {
-      const aiErrorSummary = formatAIUnavailableMessage("generate_prd", errorMessage);
-      return ToolResultFormatter.formatSuccess("generate_prd", {
-        content: [{ type: "text", text: aiErrorSummary }],
-        success: false,
-        aiAvailable: false,
-      });
+      // A PRD cannot be produced without a model: report a failed call
+      // (dispatcher maps a throw to `isError: true`), never a success.
+      throw new Error(
+        `generate_prd needs an AI provider and none is available (${errorMessage}). ` +
+          "Set one of ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY, PERPLEXITY_API_KEY or " +
+          "GOOGLE_VERTEX_PROJECT and restart the server."
+      );
     }
 
     // Non-AI errors are genuine failures. Swallowing them into a
@@ -92,61 +101,19 @@ async function executeGeneratePRD(args: GeneratePRDArgs): Promise<MCPResponse> {
   }
 }
 
-/**
- * Helper function to format AI unavailable message
- */
-function formatAIUnavailableMessage(toolName: string, errorMessage: string): string {
-  return `# AI Service Unavailable
-
-## ${toolName} Tool Status: ⚠️ Temporarily Unavailable
-
-The AI-powered PRD generation feature is currently unavailable because no AI providers are configured.
-
-### What happened?
-${errorMessage}
-
-### How to fix this:
-
-1. **Configure at least one AI provider** by setting environment variables:
-   \`\`\`bash
-   # Anthropic Claude (Recommended)
-   export ANTHROPIC_API_KEY="your_anthropic_api_key_here"
-
-   # OpenAI GPT (Alternative)
-   export OPENAI_API_KEY="your_openai_api_key_here"
-
-   # Google Gemini (Alternative)
-   export GOOGLE_API_KEY="your_google_api_key_here"
-
-   # Perplexity (For research)
-   export PERPLEXITY_API_KEY="your_perplexity_api_key_here"
-   \`\`\`
-
-2. **Restart the MCP server** after setting the environment variables
-
-3. **Try the command again** once AI services are available
-
-### Alternative Options:
-
-While AI services are unavailable, you can still:
-- Use non-AI GitHub project management features
-- Create manual PRDs using templates
-- Manage existing projects and tasks
-- Use other MCP tools that don't require AI
-
-### Need Help?
-
-- Check the documentation for API key setup instructions
-- Verify your API keys are valid and have sufficient credits
-- Contact support if the issue persists
-
-The MCP server will continue to work normally for all non-AI features.`;
+/** Result of `PRDGenerationService.validatePRDCompleteness`. */
+interface PRDValidation {
+  isComplete: boolean;
+  score: number;
+  missingElements: string[];
+  recommendations: string[];
+  qualityIssues: string[];
 }
 
 /**
  * Helper function to format PRD generation summary
  */
-function formatPRDGenerationSummary(prd: any, validation: any): string {
+function formatPRDGenerationSummary(prd: PRDDocument, validation: PRDValidation): string {
   const sections = [
     "# PRD Generation Complete",
     "",
@@ -181,7 +148,7 @@ function formatPRDGenerationSummary(prd: any, validation: any): string {
   if (prd.targetUsers && prd.targetUsers.length > 0) {
     sections.push(
       "## Target Users",
-      ...prd.targetUsers.slice(0, 3).map((user: any) => `- **${user.name}**: ${user.description}`),
+      ...prd.targetUsers.slice(0, 3).map((user) => `- **${user.name}**: ${user.description}`),
       ""
     );
   }
@@ -191,7 +158,7 @@ function formatPRDGenerationSummary(prd: any, validation: any): string {
     sections.push("## Key Features", `**Total Features:** ${prd.features.length}`, "");
 
     // Feature breakdown by priority
-    const featuresByPriority = prd.features.reduce((acc: any, feature: any) => {
+    const featuresByPriority = prd.features.reduce<Record<string, number>>((acc, feature) => {
       acc[feature.priority] = (acc[feature.priority] || 0) + 1;
       return acc;
     }, {});
@@ -199,21 +166,21 @@ function formatPRDGenerationSummary(prd: any, validation: any): string {
     sections.push(
       "**Features by Priority:**",
       ...Object.entries(featuresByPriority).map(
-        ([priority, count]) => `- ${priority}: ${count} feature${(count as number) > 1 ? "s" : ""}`
+        ([priority, count]) => `- ${priority}: ${count} feature${count > 1 ? "s" : ""}`
       ),
       ""
     );
 
     // Top priority features
     const highPriorityFeatures = prd.features
-      .filter((f: any) => f.priority === "critical" || f.priority === "high")
+      .filter((f) => f.priority === TaskPriority.CRITICAL || f.priority === TaskPriority.HIGH)
       .slice(0, 5);
 
     if (highPriorityFeatures.length > 0) {
       sections.push(
         "**High-Priority Features:**",
         ...highPriorityFeatures.map(
-          (feature: any) => `- ${feature.title} (complexity: ${feature.estimatedComplexity}/10)`
+          (feature) => `- ${feature.title} (complexity: ${feature.estimatedComplexity}/10)`
         ),
         ""
       );
@@ -229,7 +196,7 @@ function formatPRDGenerationSummary(prd: any, validation: any): string {
     );
 
     // Requirements by category
-    const reqsByCategory = prd.technicalRequirements.reduce((acc: any, req: any) => {
+    const reqsByCategory = prd.technicalRequirements.reduce<Record<string, number>>((acc, req) => {
       acc[req.category] = (acc[req.category] || 0) + 1;
       return acc;
     }, {});
@@ -237,8 +204,7 @@ function formatPRDGenerationSummary(prd: any, validation: any): string {
     sections.push(
       "**Requirements by Category:**",
       ...Object.entries(reqsByCategory).map(
-        ([category, count]) =>
-          `- ${category}: ${count} requirement${(count as number) > 1 ? "s" : ""}`
+        ([category, count]) => `- ${category}: ${count} requirement${count > 1 ? "s" : ""}`
       ),
       ""
     );

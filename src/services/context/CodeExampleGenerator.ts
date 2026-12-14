@@ -1,8 +1,8 @@
-import { generateObject } from "ai";
+import { generateText, Output } from "ai";
 import { z } from "zod";
 import type { AITask } from "../../domain/ai-types";
 import type { CodeExample } from "../../domain/task-context-schemas";
-import { type ILogger, Logger } from "../../infrastructure/logger";
+import { getLogger, type ILogger } from "../../infrastructure/logger";
 import { AIServiceFactory } from "../ai/AIServiceFactory";
 import { InputSanitizer } from "../utils/InputSanitizer";
 
@@ -41,7 +41,7 @@ export class CodeExampleGenerator {
 
   constructor(aiFactory?: AIServiceFactory, logger?: ILogger) {
     this.aiFactory = aiFactory ?? AIServiceFactory.getInstance();
-    this.logger = logger ?? Logger.getInstance();
+    this.logger = logger ?? getLogger("CodeExampleGenerator");
     this.exampleTemplates = this.initializeTemplates();
   }
 
@@ -50,7 +50,7 @@ export class CodeExampleGenerator {
    */
   async generateExamples(
     task: AITask,
-    technicalContext?: any,
+    technicalContext?: Record<string, unknown>,
     maxExamples: number = 3
   ): Promise<CodeExample[]> {
     try {
@@ -62,16 +62,16 @@ export class CodeExampleGenerator {
 
       const prompt = this.buildCodeExamplePrompt(task, technicalContext);
 
-      const result = await generateObject({
+      const result = await generateText({
         model,
-        system: this.getSystemPrompt(),
+        instructions: this.getSystemPrompt(),
         prompt,
-        schema: CodeExamplesSchema,
+        output: Output.object({ schema: CodeExamplesSchema }),
         maxOutputTokens: 2000,
         temperature: 0.4,
       });
 
-      return result.object.examples.slice(0, maxExamples) as CodeExample[];
+      return result.output.examples.slice(0, maxExamples) as CodeExample[];
     } catch (error) {
       this.logger.error("Error generating code examples", error);
       // Fallback to templates
@@ -630,7 +630,7 @@ const data = await withRetry(() => fetchDataFromAPI(), 3, 1000);`,
   /**
    * Build prompt for code example generation
    */
-  private buildCodeExamplePrompt(task: AITask, technicalContext?: any): string {
+  private buildCodeExamplePrompt(task: AITask, technicalContext?: Record<string, unknown>): string {
     const techStack = this.detectTechnologyStack(task, technicalContext);
 
     return `Generate relevant code examples for this development task:
@@ -657,7 +657,10 @@ Focus on practical examples that developers can reference during implementation.
   /**
    * Detect technology stack from task
    */
-  private detectTechnologyStack(task: AITask, _technicalContext?: any): string[] {
+  private detectTechnologyStack(
+    task: AITask,
+    _technicalContext?: Record<string, unknown>
+  ): string[] {
     const stack: string[] = [];
     const taskText = `${task.title} ${task.description}`.toLowerCase();
 

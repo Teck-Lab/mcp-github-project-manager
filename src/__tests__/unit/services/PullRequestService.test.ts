@@ -1,298 +1,228 @@
-import { beforeEach, describe, expect, it, type Mocked, type MockedFunction, vi } from "vitest";
-import { DomainError } from "../../../domain/errors";
-import type { GitHubRepositoryFactory } from "../../../infrastructure/github/GitHubRepositoryFactory";
+import { beforeEach, describe, expect, it, type Mocked, vi } from "vitest";
+import { DomainError, GitHubApiError, RateLimitError } from "../../../domain/errors";
+import type {
+  GitHubPullRequestRepository,
+  PullRequestDetails,
+} from "../../../infrastructure/github/repositories/GitHubPullRequestRepository";
 import { PullRequestService } from "../../../services/PullRequestService";
+import { asFactory } from "../../helpers/mockTypes";
 
-vi.mock("../../../infrastructure/github/GitHubRepositoryFactory");
+const pr = (number: number): PullRequestDetails => ({
+  number,
+  title: `PR ${number}`,
+  state: "open",
+  draft: false,
+  body: "",
+  head: "f",
+  base: "m",
+  user: "alice",
+  merged: false,
+  url: "u",
+  updatedAt: "2026-01-01T00:00:00Z",
+});
 
 describe("PullRequestService", () => {
   let service: PullRequestService;
-  let mockFactory: Mocked<GitHubRepositoryFactory>;
-  let mockOctokit: {
-    rest: {
-      pulls: {
-        create: MockedFunction<any>;
-        get: MockedFunction<any>;
-        list: MockedFunction<any>;
-        update: MockedFunction<any>;
-        merge: MockedFunction<any>;
-        listReviews: MockedFunction<any>;
-        createReview: MockedFunction<any>;
-      };
-    };
-  };
-
-  const config = { owner: "testOwner", repo: "testRepo" };
+  let prRepo: Mocked<GitHubPullRequestRepository>;
 
   beforeEach(() => {
-    vi.clearAllMocks();
-
-    mockOctokit = {
-      rest: {
-        pulls: {
-          create: vi.fn(),
-          get: vi.fn(),
-          list: vi.fn(),
-          update: vi.fn(),
-          merge: vi.fn(),
-          listReviews: vi.fn(),
-          createReview: vi.fn(),
-        },
-      },
-    };
-
-    mockFactory = {
-      getOctokit: vi.fn().mockReturnValue(mockOctokit),
-      getConfig: vi.fn().mockReturnValue(config),
-    } as unknown as Mocked<GitHubRepositoryFactory>;
-
-    service = new PullRequestService(mockFactory);
+    prRepo = {
+      create: vi.fn(),
+      get: vi.fn(),
+      getMergeability: vi.fn(),
+      listPage: vi.fn(),
+      update: vi.fn(),
+      merge: vi.fn(),
+      listReviewsPage: vi.fn(),
+      createReview: vi.fn(),
+    } as unknown as Mocked<GitHubPullRequestRepository>;
+    service = new PullRequestService(asFactory({ createPullRequestRepository: () => prRepo }));
   });
 
-  describe("createPullRequest", () => {
-    it("should create a pull request with required fields", async () => {
-      mockOctokit.rest.pulls.create.mockResolvedValueOnce({
-        data: {
-          number: 1,
-          id: 100,
-          title: "Feature",
-          state: "open",
-          html_url: "https://github.com/pr/1",
-        },
-      });
+  it("creates a pull request through the repository", async () => {
+    const created = { number: 1, id: 100, title: "Feature", state: "open", url: "u" };
+    prRepo.create.mockResolvedValueOnce(created);
 
-      const result = await service.createPullRequest({
-        title: "Feature",
-        head: "feature-branch",
-        base: "main",
-      });
+    const data = { title: "Feature", head: "feature", base: "main" };
+    expect(await service.createPullRequest(data)).toEqual({ ok: true, value: created });
+    expect(prRepo.create).toHaveBeenCalledWith(data);
+  });
 
-      expect(result).toEqual({
-        number: 1,
-        id: 100,
-        title: "Feature",
-        state: "open",
-        url: "https://github.com/pr/1",
-      });
-      expect(mockOctokit.rest.pulls.create).toHaveBeenCalledWith({
-        owner: "testOwner",
-        repo: "testRepo",
-        title: "Feature",
-        body: "",
-        head: "feature-branch",
-        base: "main",
-        draft: false,
-      });
-    });
+  it("answers a create GitHub rejects (no commits between branches) as a typed refusal", async () => {
+    prRepo.create.mockRejectedValueOnce(
+      new GitHubApiError("Validation error: No commits between main and f", 422)
+    );
 
-    it("should create a draft pull request", async () => {
-      mockOctokit.rest.pulls.create.mockResolvedValueOnce({
-        data: {
-          number: 2,
-          id: 101,
-          title: "WIP",
-          state: "open",
-          html_url: "https://github.com/pr/2",
-        },
-      });
-
-      const result = await service.createPullRequest({
-        title: "WIP",
-        head: "wip-branch",
-        base: "main",
-        draft: true,
-      });
-
-      expect(result.number).toBe(2);
-      expect(mockOctokit.rest.pulls.create).toHaveBeenCalledWith(
-        expect.objectContaining({ draft: true })
-      );
-    });
-
-    it("should throw mapped error on API failure", async () => {
-      mockOctokit.rest.pulls.create.mockRejectedValueOnce(new Error("Conflict"));
-
-      await expect(
-        service.createPullRequest({ title: "PR", head: "h", base: "b" })
-      ).rejects.toThrow(DomainError);
+    expect(await service.createPullRequest({ title: "t", head: "f", base: "main" })).toMatchObject({
+      ok: false,
+      code: "VALIDATION_FAILED",
     });
   });
 
-  describe("getPullRequest", () => {
-    it("should return full PR details", async () => {
-      mockOctokit.rest.pulls.get.mockResolvedValueOnce({
-        data: {
-          number: 1,
-          title: "PR",
-          state: "open",
-          body: "desc",
-          head: { ref: "feature" },
-          base: { ref: "main" },
-          user: { login: "alice" },
-          merged: false,
-          html_url: "https://github.com/pr/1",
-        },
-      });
+  it("lists open pull requests by default and follows the cursor page by page", async () => {
+    prRepo.listPage
+      .mockResolvedValueOnce({ items: [pr(1), pr(2)], hasNext: true })
+      .mockResolvedValueOnce({ items: [pr(3)], hasNext: false });
 
-      const result = await service.getPullRequest({ pullNumber: 1 });
-
-      expect(result).toEqual({
-        number: 1,
-        title: "PR",
-        state: "open",
-        body: "desc",
-        head: "feature",
-        base: "main",
-        user: "alice",
-        merged: false,
-        url: "https://github.com/pr/1",
-      });
+    const first = await service.listPullRequestsPage({ limit: 2 });
+    const second = await service.listPullRequestsPage({
+      limit: 2,
+      cursor: first.pageInfo.nextCursor,
     });
 
-    it("should default user to unknown when null", async () => {
-      mockOctokit.rest.pulls.get.mockResolvedValueOnce({
-        data: {
-          number: 1,
-          title: "PR",
-          state: "open",
-          body: null,
-          head: { ref: "f" },
-          base: { ref: "m" },
-          user: null,
-          merged: false,
-          html_url: "url",
-        },
-      });
-
-      const result = await service.getPullRequest({ pullNumber: 1 });
-      expect(result.user).toBe("unknown");
-      expect(result.body).toBe("");
-    });
+    expect(prRepo.listPage).toHaveBeenNthCalledWith(1, { state: "open", page: 1, perPage: 2 });
+    expect(prRepo.listPage).toHaveBeenNthCalledWith(2, { state: "open", page: 2, perPage: 2 });
+    expect([...first.items, ...second.items].map((p) => p.number)).toEqual([1, 2, 3]);
+    expect(second.pageInfo.hasMore).toBe(false);
   });
 
-  describe("listPullRequests", () => {
-    it("should list PRs with defaults", async () => {
-      mockOctokit.rest.pulls.list.mockResolvedValueOnce({
-        data: [
-          { number: 1, title: "A", state: "open", user: { login: "bob" }, html_url: "url1" },
-          { number: 2, title: "B", state: "closed", user: null, html_url: "url2" },
-        ],
-      });
-
-      const result = await service.listPullRequests({});
-
-      expect(result).toHaveLength(2);
-      expect(result[1].user).toBe("unknown");
-      expect(mockOctokit.rest.pulls.list).toHaveBeenCalledWith(
-        expect.objectContaining({ state: "open", per_page: 30 })
-      );
-    });
-
-    it("should pass custom state and limit", async () => {
-      mockOctokit.rest.pulls.list.mockResolvedValueOnce({ data: [] });
-
-      const result = await service.listPullRequests({ state: "closed", limit: 5 });
-
-      expect(result).toEqual([]);
-      expect(mockOctokit.rest.pulls.list).toHaveBeenCalledWith(
-        expect.objectContaining({ state: "closed", per_page: 5 })
-      );
-    });
-  });
-
-  describe("updatePullRequest", () => {
-    it("should update PR fields", async () => {
-      mockOctokit.rest.pulls.update.mockResolvedValueOnce({
-        data: { number: 1, title: "Updated", state: "open", html_url: "url" },
-      });
-
-      const result = await service.updatePullRequest({
-        pullNumber: 1,
-        title: "Updated",
-        state: "open",
-      });
-
-      expect(result).toEqual({ number: 1, title: "Updated", state: "open", url: "url" });
-    });
+  it("rejects a cursor that is not one of ours instead of restarting from page 1", async () => {
+    await expect(service.listPullRequestsPage({ cursor: "bogus" })).rejects.toThrow(
+      /Invalid cursor/
+    );
+    expect(prRepo.listPage).not.toHaveBeenCalled();
   });
 
   describe("mergePullRequest", () => {
-    it("should merge with default method", async () => {
-      mockOctokit.rest.pulls.merge.mockResolvedValueOnce({
-        data: { merged: true, message: "Merged", sha: "abc123" },
+    it("merges and reports the merge commit", async () => {
+      prRepo.merge.mockResolvedValueOnce({ merged: true, message: "Merged", sha: "abc" });
+
+      const result = await service.mergePullRequest({ pullNumber: 2, mergeMethod: "squash" });
+
+      expect(result).toEqual({
+        ok: true,
+        value: { dryRun: false, merged: true, sha: "abc", message: "Merged" },
       });
-
-      const result = await service.mergePullRequest({ pullNumber: 1 });
-
-      expect(result).toEqual({ merged: true, message: "Merged", sha: "abc123" });
-      expect(mockOctokit.rest.pulls.merge).toHaveBeenCalledWith(
-        expect.objectContaining({ merge_method: "merge" })
+      expect(prRepo.merge).toHaveBeenCalledWith(
+        2,
+        expect.objectContaining({ mergeMethod: "squash" })
       );
     });
 
-    it("should merge with squash method", async () => {
-      mockOctokit.rest.pulls.merge.mockResolvedValueOnce({
-        data: { merged: true, message: "Squashed", sha: "def456" },
+    it("a dry run explains what blocks the merge and never merges", async () => {
+      prRepo.getMergeability.mockResolvedValueOnce({
+        number: 2,
+        state: "open",
+        merged: false,
+        draft: true,
+        mergeable: false,
+        mergeableState: "dirty",
+        headSha: "h1",
       });
 
-      const result = await service.mergePullRequest({
-        pullNumber: 2,
-        mergeMethod: "squash",
-        commitTitle: "feat: squash",
-      });
+      const result = await service.mergePullRequest({ pullNumber: 2, dryRun: true, sha: "h0" });
 
-      expect(result.merged).toBe(true);
-      expect(mockOctokit.rest.pulls.merge).toHaveBeenCalledWith(
-        expect.objectContaining({ merge_method: "squash", commit_title: "feat: squash" })
-      );
+      expect(result.ok && result.value).toMatchObject({
+        dryRun: true,
+        merged: false,
+        wouldMerge: false,
+        headSha: "h1",
+      });
+      const reasons = result.ok && result.value.dryRun ? result.value.reasons.join(" ") : "";
+      expect(reasons).toMatch(/draft/i);
+      expect(reasons).toMatch(/dirty/);
+      expect(reasons).toMatch(/Head moved/);
+      expect(prRepo.merge).not.toHaveBeenCalled();
     });
 
-    it("should throw mapped error on merge conflict", async () => {
-      mockOctokit.rest.pulls.merge.mockRejectedValueOnce(new Error("Merge conflict"));
+    it("a dry run of a clean pull request says it would merge", async () => {
+      prRepo.getMergeability.mockResolvedValueOnce({
+        number: 2,
+        state: "open",
+        merged: false,
+        draft: false,
+        mergeable: true,
+        mergeableState: "clean",
+        headSha: "h1",
+      });
+
+      const result = await service.mergePullRequest({ pullNumber: 2, dryRun: true });
+
+      expect(result.ok && result.value).toMatchObject({ wouldMerge: true, reasons: [] });
+    });
+
+    it("answers a pull request GitHub will not merge (405) as NOT_MERGEABLE", async () => {
+      prRepo.merge.mockRejectedValueOnce(new GitHubApiError("Pull Request is not mergeable", 405));
+
+      expect(await service.mergePullRequest({ pullNumber: 1 })).toMatchObject({
+        ok: false,
+        code: "NOT_MERGEABLE",
+      });
+    });
+
+    it("answers a moved head (409) as HEAD_CHANGED", async () => {
+      prRepo.merge.mockRejectedValueOnce(new GitHubApiError("Head branch was modified", 409));
+
+      expect(await service.mergePullRequest({ pullNumber: 1, sha: "old" })).toMatchObject({
+        ok: false,
+        code: "HEAD_CHANGED",
+      });
+      expect(prRepo.merge).toHaveBeenCalledWith(1, expect.objectContaining({ sha: "old" }));
+    });
+
+    it("keeps real failures as errors, not refusals", async () => {
+      prRepo.merge.mockRejectedValueOnce(new RateLimitError("rate limited"));
 
       await expect(service.mergePullRequest({ pullNumber: 1 })).rejects.toThrow(DomainError);
     });
   });
 
-  describe("listPullRequestReviews", () => {
-    it("should list reviews for a PR", async () => {
-      mockOctokit.rest.pulls.listReviews.mockResolvedValueOnce({
-        data: [
-          { id: 10, user: { login: "reviewer" }, state: "APPROVED", body: "LGTM" },
-          { id: 11, user: null, state: "COMMENTED", body: null },
-        ],
+  describe("createPullRequestReview", () => {
+    it("approves without a body", async () => {
+      prRepo.createReview.mockResolvedValueOnce({ id: 1, user: "a", state: "APPROVED", body: "" });
+
+      const result = await service.createPullRequestReview({ pullNumber: 4, event: "APPROVE" });
+
+      expect(result.ok).toBe(true);
+      expect(prRepo.createReview).toHaveBeenCalledWith(
+        4,
+        expect.objectContaining({ event: "APPROVE" })
+      );
+    });
+
+    it("refuses REQUEST_CHANGES without anything to say before calling GitHub", async () => {
+      const result = await service.createPullRequestReview({
+        pullNumber: 4,
+        event: "REQUEST_CHANGES",
+        body: "  ",
       });
 
-      const result = await service.listPullRequestReviews({ pullNumber: 1 });
+      expect(result).toMatchObject({ ok: false, code: "BODY_REQUIRED" });
+      expect(prRepo.createReview).not.toHaveBeenCalled();
+    });
 
-      expect(result).toHaveLength(2);
-      expect(result[0]).toEqual({ id: 10, user: "reviewer", state: "APPROVED", body: "LGTM" });
-      expect(result[1].user).toBe("unknown");
-      expect(result[1].body).toBe("");
+    it("accepts inline comments as the content of a COMMENT review", async () => {
+      prRepo.createReview.mockResolvedValueOnce({ id: 2, user: "a", state: "COMMENTED", body: "" });
+
+      const result = await service.createPullRequestReview({
+        pullNumber: 4,
+        event: "COMMENT",
+        comments: [{ path: "a.ts", body: "nit" }],
+      });
+
+      expect(result.ok).toBe(true);
+    });
+
+    it("answers GitHub's refusal (e.g. approving your own PR) as REVIEW_REJECTED", async () => {
+      prRepo.createReview.mockRejectedValueOnce(
+        new GitHubApiError("Can not approve your own pull request", 422)
+      );
+
+      expect(
+        await service.createPullRequestReview({ pullNumber: 4, event: "APPROVE" })
+      ).toMatchObject({ ok: false, code: "REVIEW_REJECTED" });
     });
   });
 
-  describe("createPullRequestReview", () => {
-    it("should create an approval review", async () => {
-      mockOctokit.rest.pulls.createReview.mockResolvedValueOnce({
-        data: { id: 20, user: { login: "alice" }, state: "APPROVED", body: "Looks good" },
-      });
-
-      const result = await service.createPullRequestReview({
-        pullNumber: 1,
-        event: "APPROVE",
-        body: "Looks good",
-      });
-
-      expect(result).toEqual({ id: 20, user: "alice", state: "APPROVED", body: "Looks good" });
+  it("lists reviews page by page", async () => {
+    prRepo.listReviewsPage.mockResolvedValueOnce({
+      items: [{ id: 1, user: "a", state: "APPROVED", body: "" }],
+      hasNext: false,
     });
 
-    it("should throw mapped error on review failure", async () => {
-      mockOctokit.rest.pulls.createReview.mockRejectedValueOnce(new Error("Forbidden"));
+    const page = await service.listPullRequestReviewsPage({ pullNumber: 3, limit: 10 });
 
-      await expect(
-        service.createPullRequestReview({ pullNumber: 1, event: "APPROVE" })
-      ).rejects.toThrow(DomainError);
-    });
+    expect(prRepo.listReviewsPage).toHaveBeenCalledWith(3, { page: 1, perPage: 10 });
+    expect(page.items).toHaveLength(1);
   });
 });

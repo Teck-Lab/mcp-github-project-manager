@@ -1,0 +1,355 @@
+import { type ActionOutcome, failedOutcome, okOutcome } from "../../../../../domain/contract";
+import { AgentContextService } from "../../../../../services/agent/AgentContextService";
+import { AgentRegistrationService } from "../../../../../services/agent/AgentRegistrationService";
+import { TaskCheckoutService } from "../../../../../services/agent/TaskCheckoutService";
+import { WorkValidationService } from "../../../../../services/agent/WorkValidationService";
+import { WorkProductStore } from "../../../../agent/WorkProductStore";
+import { executeCheckWorkStatus } from "../../../agent-orchestration-tools";
+import { getAgentQueryService, getSharedAgentStore } from "../../../shared-services";
+import { createGitHubFactory } from "../../../tool-factory";
+import { nextAction } from "../../shared/contract";
+import { unknownAction } from "../../shared/errors";
+import { withoutAction } from "../../shared/routing";
+import { getSnapshotService } from "../../shared/services";
+import { agentManageTool } from "../agent_manage/schema";
+import {
+  checkoutActions,
+  getMyStateAction,
+  nextActionsForState,
+  recoveryActions,
+  reworkCheckoutActions,
+  startWorkActions,
+} from "./next-actions";
+import { lazyOpsPolicy } from "./ops-policy";
+import { type AgentWorkArgs, agentWorkTool } from "./schema";
+
+/** A lifecycle result as the services report it: a refusal always carries a stable `code`. */
+interface LifecycleResult {
+  success: boolean;
+  code?: string;
+  message: string;
+}
+
+function lifecycleOutcome<R extends LifecycleResult>(
+  result: R,
+  onSuccess: () => ActionOutcome["nextActions"],
+  agentId: string | undefined,
+  projectId?: string,
+  taskId?: string,
+  reviewQueue?: boolean
+): ActionOutcome<R> {
+  return result.success
+    ? okOutcome(result, { nextActions: onSuccess() })
+    : failedOutcome(result.code ?? "REFUSED", {
+        data: result,
+        nextActions: recoveryActions(
+          result.code ?? "REFUSED",
+          agentId,
+          projectId,
+          taskId,
+          reviewQueue
+        ),
+      });
+}
+
+function checkoutService(): TaskCheckoutService {
+  const factory = createGitHubFactory();
+  return new TaskCheckoutService(
+    factory,
+    getSharedAgentStore(),
+    new AgentContextService(factory),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    lazyOpsPolicy
+  );
+}
+
+/**
+ * The way out of "no PR recorded for this task": the holder submits its work product.
+ * Without a holder there is no agent to submit as, so nothing is offered.
+ */
+async function submitWorkProductActions(taskId: string): Promise<ActionOutcome["nextActions"]> {
+  const holder = (await getSharedAgentStore().listAgents()).find((a) => a.currentTaskId === taskId);
+  if (!holder) return [];
+  return [
+    nextAction(
+      agentManageTool,
+      {
+        action: "submit_work_product",
+        agentId: holder.id,
+        taskId,
+        summary: `Work for #${taskId}`,
+      },
+      `Record the work product for task ${taskId} with prNumber set to the PR whose description says "Closes #${taskId}", then submit it for review`
+    ),
+  ];
+}
+
+/** Actions that change which task is claimed or in review: the next insights/brief read must not serve the pre-write snapshot. */
+const SNAPSHOT_INVALIDATING: ReadonlySet<string> = new Set([
+  "checkout_task",
+  "release_task",
+  "complete_task",
+  "approve_task",
+  "reject_task",
+]);
+
+export async function executeAgentWork(args: AgentWorkArgs): Promise<unknown> {
+  const outcome = await runAgentWork(args);
+  if (SNAPSHOT_INVALIDATING.has(args.action)) getSnapshotService().invalidate();
+  return outcome;
+}
+
+async function runAgentWork(args: AgentWorkArgs): Promise<unknown> {
+  switch (args.action) {
+    case "register": {
+      const result = await new AgentRegistrationService(getSharedAgentStore()).register(
+        withoutAction(args)
+      );
+      if (!result.ok) return failedOutcome(result.code, { data: { message: result.message } });
+      return okOutcome(result.agent, {
+        nextActions: checkoutActions(
+          result.agent.id,
+          `Claim the first task for ${result.agent.name} (${result.agent.id})`,
+          undefined
+        ),
+      });
+    }
+
+    case "get_my_state": {
+      const state = await getAgentQueryService().getAgentState(args.agentId, {
+        staleAfterMinutes: args.staleAfterMinutes,
+      });
+      if (!state) {
+        return failedOutcome("AGENT_NOT_FOUND", {
+          data: { message: `Agent not found: ${args.agentId}` },
+        });
+      }
+      return okOutcome(state, { nextActions: nextActionsForState(state) });
+    }
+
+    case "checkout_task": {
+      const result = await checkoutService().checkoutTask(args.agentId, withoutAction(args));
+      return lifecycleOutcome(
+        result,
+        () =>
+          result.issueNumber === undefined
+            ? []
+            : startWorkActions(args.agentId, String(result.issueNumber)),
+        args.agentId,
+        args.projectId,
+        undefined,
+        args.reviewQueue === true
+      );
+    }
+
+    case "release_task": {
+      const result = await checkoutService().releaseTask(args.agentId, args.taskId, args.reason);
+      return lifecycleOutcome(
+        result,
+        () =>
+          checkoutActions(
+            args.agentId,
+            "The task is back in the pool: claim another one",
+            result.projectId
+          ),
+        args.agentId
+      );
+    }
+
+    case "complete_task": {
+      const result = await checkoutService().completeTask(args.agentId, args.taskId, args.summary, {
+        closeIssue: args.closeIssue,
+        prNumber: args.prNumber,
+        autoCheckoutNext: args.autoCheckoutNext,
+      });
+      return lifecycleOutcome(
+        result,
+        () =>
+          result.nextTask?.success && result.nextTask.issueNumber !== undefined
+            ? startWorkActions(args.agentId, String(result.nextTask.issueNumber))
+            : checkoutActions(args.agentId, "Claim the next task", result.projectId),
+        args.agentId,
+        undefined,
+        args.taskId
+      );
+    }
+
+    case "heartbeat": {
+      const result = await checkoutService().processHeartbeat({
+        ...withoutAction(args),
+        timestamp: new Date().toISOString(),
+      });
+      return lifecycleOutcome(
+        result,
+        () =>
+          args.taskId === undefined
+            ? [getMyStateAction(args.agentId, "See the held task and what to do next")]
+            : [
+                nextAction(
+                  agentWorkTool,
+                  { action: "submit_for_review", agentId: args.agentId, taskId: args.taskId },
+                  "Hand the work to a reviewer once it is done"
+                ),
+                nextAction(
+                  agentWorkTool,
+                  {
+                    action: "release_task",
+                    agentId: args.agentId,
+                    taskId: args.taskId,
+                    reason: args.blockerDescription ?? "Cannot finish",
+                  },
+                  "Give the task back if it is blocked or cannot be finished"
+                ),
+              ],
+        args.agentId
+      );
+    }
+
+    case "check_work_status": {
+      const { structuredContent: status } = await executeCheckWorkStatus(withoutAction(args));
+      if (status.reviewStatus === "changes_requested") {
+        return okOutcome(status, {
+          nextActions: [
+            nextAction(
+              agentWorkTool,
+              { action: "get_handoff_context", taskId: args.taskId },
+              "Read the reviewers' feedback before pushing fixes"
+            ),
+          ],
+        });
+      }
+      if (status.prState !== "none") return okOutcome(status, { nextActions: [] });
+      // No PR is recorded: the holder submits its work product. With no holder the
+      // status says so explicitly: there is nothing for anyone to call.
+      const nextActions = await submitWorkProductActions(args.taskId);
+      return okOutcome(
+        nextActions.length > 0
+          ? status
+          : {
+              ...status,
+              actionRequired:
+                `${status.actionRequired ?? ""} No agent currently holds task ${args.taskId}, so there is nothing to submit: claim it first.`.trim(),
+            },
+        { nextActions }
+      );
+    }
+
+    case "get_task_context": {
+      const factory = createGitHubFactory();
+      const issueNumber = Number(args.taskId);
+      const context = await new AgentContextService(factory).getTaskContext(
+        args.taskId,
+        issueNumber
+      );
+      return okOutcome(context, {
+        nextActions: [
+          nextAction(
+            agentWorkTool,
+            { action: "get_handoff_context", taskId: args.taskId },
+            "Add the parent's prior work and rejection feedback to this context"
+          ),
+        ],
+      });
+    }
+
+    case "submit_for_review": {
+      const result = await checkoutService().submitForReview(
+        args.agentId,
+        args.taskId,
+        args.summary
+      );
+      return lifecycleOutcome(
+        result,
+        () => [
+          nextAction(
+            agentWorkTool,
+            { action: "check_work_status", taskId: args.taskId },
+            "Wait for a review verdict, then check the PR and review state"
+          ),
+          getMyStateAction(
+            args.agentId,
+            "Confirm the task is in review and see what to do while waiting"
+          ),
+        ],
+        args.agentId,
+        undefined,
+        args.taskId
+      );
+    }
+
+    case "approve_task": {
+      const result = await checkoutService().approveTask(
+        args.reviewerId,
+        args.taskId,
+        args.summary
+      );
+      return lifecycleOutcome(
+        result,
+        () =>
+          checkoutActions(
+            args.reviewerId,
+            "Take the next task awaiting review",
+            result.projectId,
+            true
+          ),
+        args.reviewerId
+      );
+    }
+
+    case "reject_task": {
+      const result = await checkoutService().rejectTask(
+        args.reviewerId,
+        args.taskId,
+        args.feedback
+      );
+      return lifecycleOutcome(
+        result,
+        () => [
+          ...(result.releasedAgentIds ?? [])
+            .filter((id) => id !== args.reviewerId)
+            .flatMap((id) =>
+              reworkCheckoutActions(
+                id,
+                Number(args.taskId),
+                `Take task ${args.taskId} back for rework: the rejection feedback comes back as reworkFeedback, and the task is held for you`,
+                result.projectId
+              )
+            ),
+          ...checkoutActions(
+            args.reviewerId,
+            "Take the next task awaiting review",
+            result.projectId,
+            true
+          ),
+        ],
+        args.reviewerId
+      );
+    }
+
+    case "validate_work_product": {
+      const factory = createGitHubFactory();
+      const checkout = checkoutService();
+      const validation = await new WorkValidationService(
+        factory,
+        new WorkProductStore(factory),
+        (n) => checkout.getReworkFeedback(n)
+      ).validate(Number(args.taskId));
+      return okOutcome(validation);
+    }
+
+    case "get_handoff_context": {
+      const factory = createGitHubFactory();
+      const checkout = checkoutService();
+      const handoff = await new WorkValidationService(factory, new WorkProductStore(factory), (n) =>
+        checkout.getReworkFeedback(n)
+      ).handoffContext(Number(args.taskId));
+      return okOutcome(handoff);
+    }
+
+    default:
+      return unknownAction("agent_work", (args as { action: string }).action);
+  }
+}

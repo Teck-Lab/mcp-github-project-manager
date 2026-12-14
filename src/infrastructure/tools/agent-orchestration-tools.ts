@@ -10,35 +10,19 @@
  */
 
 import { z } from "zod";
-import type {
-  Agent,
-  AgentActivityEntry,
-  AgentMetrics,
-  BudgetStatus,
-  WorkProduct,
-} from "../../domain/agent-orchestration-types";
+import type { WorkProduct } from "../../domain/agent-orchestration-types";
 import {
   AgentActivityEntrySchema,
   AgentMetricsSchema,
   AgentSchema,
   AgentTaskContextSchema,
   BudgetStatusSchema,
-  MAX_AGENT_CHILDREN,
-  MAX_AGENT_HIERARCHY_DEPTH,
   TaskCheckoutResultSchema,
   WorkProductSchema,
 } from "../../domain/agent-orchestration-types";
-import { AgentDeregisteredEvent, AgentRegisteredEvent } from "../../domain/events/AgentEvents";
-import { DomainEventBus } from "../../domain/events/DomainEventBus";
-import { AgentBudgetService } from "../../services/agent/AgentBudgetService";
-import { AgentContextService } from "../../services/agent/AgentContextService";
-import { AgentMetricsService } from "../../services/agent/AgentMetricsService";
-import { TaskCheckoutService } from "../../services/agent/TaskCheckoutService";
-import { WorkProductService } from "../../services/agent/WorkProductService";
 import { mapErrorToMCPError } from "../../services/utils/ErrorMapper";
-import { AgentStore } from "../agent/AgentStore";
-import { ProjectFieldSetup } from "../agent/ProjectFieldSetup";
 import { WorkProductStore } from "../agent/WorkProductStore";
+import type { OctokitInstance } from "../github/types";
 import { ANNOTATION_PATTERNS } from "./annotations/tool-annotations";
 import type {
   AgentHeartbeatArgs,
@@ -229,7 +213,7 @@ export const releaseTaskTool: ToolDefinition<
     {
       name: "Release a blocked task",
       description: "Return a task to the unclaimed pool",
-      args: { agentId: "agent-abc123", taskId: "issue-42", reason: "Missing API credentials" },
+      args: { agentId: "agent-abc123", taskId: "42", reason: "Missing API credentials" },
     },
   ],
 };
@@ -253,7 +237,7 @@ export const completeTaskTool: ToolDefinition<
       description: "Mark a task as done with a summary",
       args: {
         agentId: "agent-abc123",
-        taskId: "issue-42",
+        taskId: "42",
         summary: "Implemented login form with validation and tests",
         closeIssue: true,
         autoCheckoutNext: true,
@@ -314,7 +298,7 @@ export const agentHeartbeatTool: ToolDefinition<
       args: {
         agentId: "agent-abc123",
         status: "working",
-        taskId: "issue-42",
+        taskId: "42",
         progress: 60,
         progressSummary: "Tests passing, working on edge cases",
         currentBranch: "feat/login-form",
@@ -346,7 +330,7 @@ export const submitWorkProductTool: ToolDefinition<
       description: "Submit work product with PR and test results",
       args: {
         agentId: "agent-abc123",
-        taskId: "issue-42",
+        taskId: "42",
         issueNumber: 42,
         branch: "feat/login-form",
         prNumber: 99,
@@ -382,7 +366,7 @@ export const getAgentActivityTool: ToolDefinition<
     {
       name: "Get activity dashboard",
       description: "Show all active agents and their tasks",
-      args: { includeOffline: false },
+      args: { includeOffline: false, staleAfterMinutes: 30 },
     },
   ],
 };
@@ -476,8 +460,7 @@ export const checkWorkStatusTool: ToolDefinition<
       name: "Check PR review status",
       description: "Check if a PR has been reviewed and approved",
       args: {
-        agentId: "agent-abc123",
-        taskId: "issue-42",
+        taskId: "42",
         prNumber: 99,
       },
     },
@@ -490,10 +473,14 @@ export const checkWorkStatusTool: ToolDefinition<
 
 const ReclaimStaleOutputSchema = z.object({
   reclaimed: z.number(),
+  dryRun: z.boolean(),
   details: z.array(
     z.object({
       agentId: z.string(),
       taskId: z.string(),
+      title: z.string().optional(),
+      heartbeatAgeMinutes: z.number(),
+      lastProgress: z.number().optional(),
     })
   ),
 });
@@ -515,7 +502,7 @@ export const reclaimStaleTasksTool: ToolDefinition<
     {
       name: "Reclaim tasks stale for 30+ minutes",
       description: "Recover tasks from stale agents",
-      args: { timeoutMinutes: 30 },
+      args: { staleAfterMinutes: 30 },
     },
   ],
 };
@@ -559,7 +546,7 @@ export const submitForReviewTool: ToolDefinition<
     {
       name: "Submit work for review",
       description: "Move a task into the review queue",
-      args: { agentId: "agent-abc123", taskId: "issue-42", summary: "Implemented login form" },
+      args: { agentId: "agent-abc123", taskId: "42", summary: "Implemented login form" },
     },
   ],
 };
@@ -580,7 +567,7 @@ export const approveTaskTool: ToolDefinition<
     {
       name: "Approve reviewed work",
       description: "Complete a task after review",
-      args: { reviewerId: "agent-reviewer-1", taskId: "issue-42", summary: "LGTM" },
+      args: { reviewerId: "agent-reviewer-1", taskId: "42", summary: "LGTM" },
     },
   ],
 };
@@ -601,7 +588,7 @@ export const rejectTaskTool: ToolDefinition<RejectTaskArgs, z.infer<typeof Succe
       description: "Return a task to the pool with feedback",
       args: {
         reviewerId: "agent-reviewer-1",
-        taskId: "issue-42",
+        taskId: "42",
         feedback: "Missing test coverage",
       },
     },
@@ -664,541 +651,101 @@ export const getAgentMetricsTool: ToolDefinition<
 // Executor Functions
 // ============================================================================
 
+/** How many reviews to request per page. The REST API serves at most 100. */
+const REVIEWS_PER_PAGE = 100;
+
 /**
- * Depth of an agent in the hierarchy (a root agent is depth 0).
+ * A pull request review as the REST API returns it (snake_case wire shape),
+ * reduced to the fields this tool reads. Distinct from the domain
+ * `PullRequestReview`, which is the normalized entity form.
+ */
+interface RestPullRequestReview {
+  id: number;
+  user?: { login?: string | null } | null;
+  body?: string | null;
+  state: string;
+  submitted_at?: string | null;
+}
+
+/**
+ * Fetch every review of a pull request.
  *
- * Walks toward the root, bounded by MAX_AGENT_HIERARCHY_DEPTH and a visited set
- * so a cyclic or malformed registry terminates instead of looping.
+ * `pulls.listReviews` serves 30 reviews per page by default and the endpoint
+ * has no cursor, so a pull request with more reviews than a single page holds
+ * silently loses the rest - and with them the review that decides its
+ * outcome. The endpoint paginates with `per_page` and `page`; a page that
+ * comes back shorter than requested is the last one.
  */
-async function resolveAgentDepth(store: AgentStore, agent: Agent): Promise<number> {
-  const seen = new Set<string>([agent.id]);
-  let depth = 0;
-  let current = agent;
+async function fetchPullRequestReviews(
+  octokit: OctokitInstance,
+  owner: string,
+  repo: string,
+  pullNumber: number
+): Promise<RestPullRequestReview[]> {
+  const reviews: RestPullRequestReview[] = [];
+  let page = 1;
 
-  while (current.parentAgentId && depth < MAX_AGENT_HIERARCHY_DEPTH) {
-    if (seen.has(current.parentAgentId)) break;
-    const parent = await store.getAgent(current.parentAgentId);
-    if (!parent) break;
-    seen.add(parent.id);
-    current = parent;
-    depth++;
-  }
-
-  return depth;
-}
-
-/**
- * Execute the register_agent tool.
- * Creates a new agent record in the registry.
- */
-export async function executeRegisterAgent(args: RegisterAgentArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: Agent;
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const store = new AgentStore(factory);
-
-    // If registering as a child agent, verify the parent exists and that the
-    // new agent stays inside the hierarchy's depth and fan-out limits. Without
-    // these caps, subagents can be nested and spawned without bound.
-    let parentAgent: Agent | undefined;
-    if (args.parentAgentId) {
-      parentAgent = await store.getAgent(args.parentAgentId);
-      if (!parentAgent) {
-        throw new Error(`Parent agent not found: ${args.parentAgentId}`);
-      }
-
-      const parentDepth = await resolveAgentDepth(store, parentAgent);
-      if (parentDepth + 1 >= MAX_AGENT_HIERARCHY_DEPTH) {
-        throw new Error(
-          `Cannot nest deeper than ${MAX_AGENT_HIERARCHY_DEPTH} levels: ` +
-            `"${parentAgent.name}" is already at depth ${parentDepth}`
-        );
-      }
-
-      const siblings = await store.getChildren(parentAgent.id);
-      if (siblings.length >= MAX_AGENT_CHILDREN) {
-        throw new Error(
-          `Agent "${parentAgent.name}" already has the maximum ` + `${MAX_AGENT_CHILDREN} subagents`
-        );
-      }
-    }
-
-    const agent: Agent = {
-      id: `agent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      name: args.name,
-      role: args.role,
-      runtime: args.runtime,
-      capabilities: args.capabilities,
-      status: "idle",
-      registeredAt: new Date().toISOString(),
-      metadata: args.metadata,
-      parentAgentId: args.parentAgentId,
-      budget: args.budgetTokens
-        ? {
-            totalTokens: args.budgetTokens,
-            meteredTokens: 0,
-            reportedTokens: 0,
-            usedTokens: 0,
-            warningFraction: 0.8,
-            hardStop: true,
-          }
-        : undefined,
-    };
-
-    // Inherit parent's current task context
-    if (parentAgent) {
-      agent.currentTaskId = parentAgent.currentTaskId;
-      agent.currentTaskTitle = parentAgent.currentTaskTitle;
-    }
-
-    await store.upsertAgent(agent);
-
-    const eventBus = DomainEventBus.getInstance();
-    eventBus.publish(
-      AgentRegisteredEvent.create({
-        agentId: agent.id,
-        agentName: agent.name,
-        role: agent.role,
-        runtime: agent.runtime,
-        capabilities: agent.capabilities,
-        parentAgentId: agent.parentAgentId,
-      })
-    );
-
-    return {
-      content: [{ type: "text", text: `Registered agent "${agent.name}" (${agent.id})` }],
-      structuredContent: agent,
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
-  }
-}
-
-/**
- * Execute the list_agents tool.
- * Lists registered agents with optional filtering.
- */
-export async function executeListAgents(args: ListAgentsArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: { agents: Agent[]; total: number };
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const store = new AgentStore(factory);
-
-    let agents = await store.listAgents();
-
-    if (args.role) {
-      agents = agents.filter((a) => a.role === args.role);
-    }
-    if (args.status) {
-      agents = agents.filter((a) => a.status === args.status);
-    }
-
-    const result = { agents, total: agents.length };
-
-    return {
-      content: [{ type: "text", text: `Found ${agents.length} agent(s)` }],
-      structuredContent: result,
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
-  }
-}
-
-/**
- * Execute the deregister_agent tool.
- * Removes an agent from the registry.
- */
-export async function executeDeregisterAgent(args: DeregisterAgentArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: { success: boolean; agentId: string; message: string };
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const store = new AgentStore(factory);
-
-    const agent = await store.getAgent(args.agentId);
-    const removedCount = await store.removeAgentCascade(args.agentId);
-
-    if (removedCount > 0 && agent) {
-      const eventBus = DomainEventBus.getInstance();
-      eventBus.publish(
-        AgentDeregisteredEvent.create({
-          agentId: args.agentId,
-          agentName: agent.name,
-          reason: "deregistered",
-        })
-      );
-    }
-
-    const result = {
-      success: removedCount > 0,
-      agentId: args.agentId,
-      message:
-        removedCount > 0
-          ? `Agent ${args.agentId} and ${removedCount - 1} child agent(s) deregistered`
-          : `Agent ${args.agentId} not found`,
-    };
-
-    return {
-      content: [{ type: "text", text: result.message }],
-      structuredContent: result,
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
-  }
-}
-
-/**
- * Execute the checkout_task tool.
- * Claims the next available task for an agent.
- */
-export async function executeCheckoutTask(args: CheckoutTaskArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: z.infer<typeof TaskCheckoutResultSchema>;
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const store = new AgentStore(factory);
-    const contextService = new AgentContextService(factory);
-    const service = new TaskCheckoutService(factory, store, contextService);
-
-    const result = await service.checkoutTask(args.agentId, {
-      projectId: args.projectId,
-      strategy: args.strategy,
-      labels: args.labels,
-      skipBlocked: args.skipBlocked,
-      reviewQueue: args.reviewQueue,
+  while (true) {
+    const { data } = await octokit.rest.pulls.listReviews({
+      owner,
+      repo,
+      pull_number: pullNumber,
+      per_page: REVIEWS_PER_PAGE,
+      page,
     });
 
-    const text = result.success
-      ? `Checked out issue #${result.issueNumber}: ${result.issueTitle}`
-      : result.message;
+    reviews.push(...data);
 
-    return {
-      content: [{ type: "text", text }],
-      structuredContent: result,
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
+    if (data.length < REVIEWS_PER_PAGE) break;
+    page++;
   }
+
+  return reviews;
 }
 
 /**
- * Execute the release_task tool.
- * Returns a task to the unclaimed pool.
+ * Is `candidate` a more recent review than `current`?
+ *
+ * A review carries `submitted_at` once it is submitted; a draft review (state
+ * PENDING) has none and never displaces a submitted review.
  */
-export async function executeReleaseTask(args: ReleaseTaskArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: { success: boolean; message?: string };
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const store = new AgentStore(factory);
-    const contextService = new AgentContextService(factory);
-    const service = new TaskCheckoutService(factory, store, contextService);
+function isNewerReview(candidate: RestPullRequestReview, current: RestPullRequestReview): boolean {
+  const candidateTime = candidate.submitted_at ? Date.parse(candidate.submitted_at) : NaN;
+  const currentTime = current.submitted_at ? Date.parse(current.submitted_at) : NaN;
 
-    await service.releaseTask(args.agentId, args.taskId);
-
-    return {
-      content: [{ type: "text", text: `Released task ${args.taskId} from agent ${args.agentId}` }],
-      structuredContent: { success: true, message: `Task ${args.taskId} released` },
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
+  if (!Number.isNaN(candidateTime) && !Number.isNaN(currentTime)) {
+    return candidateTime > currentTime;
   }
+  if (!Number.isNaN(candidateTime)) return true;
+  if (!Number.isNaN(currentTime)) return false;
+  // Neither carries a timestamp: the API returns reviews oldest first, so the
+  // one seen later is the newer one.
+  return true;
 }
 
 /**
- * Execute the complete_task tool.
- * Marks a task as completed.
+ * Keep the newest review of every author.
+ *
+ * The REST API returns the reviews of a pull request oldest first, so the last
+ * review of an author is the newest one - but the choice is made on
+ * `submitted_at`, so it does not depend on the ordering alone. A review that
+ * carries a state but no body (a comment-only review) states no decision and
+ * is skipped, so it cannot mask an approval.
  */
-export async function executeCompleteTask(args: CompleteTaskArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: { success: boolean; message?: string; nextTask?: unknown };
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const store = new AgentStore(factory);
-    const contextService = new AgentContextService(factory);
-    const service = new TaskCheckoutService(factory, store, contextService);
+function selectLatestReviews(reviews: RestPullRequestReview[]): Map<string, RestPullRequestReview> {
+  const latest = new Map<string, RestPullRequestReview>();
 
-    const result = await service.completeTask(args.agentId, args.taskId, args.summary, {
-      closeIssue: args.closeIssue,
-      prNumber: args.prNumber,
-      autoCheckoutNext: args.autoCheckoutNext,
-    });
+  for (const review of reviews) {
+    if (review.state === "COMMENTED" && !review.body) continue;
 
-    return {
-      content: [{ type: "text", text: result.message }],
-      structuredContent: {
-        success: result.success,
-        message: result.message,
-        nextTask: result.nextTask,
-      },
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
-  }
-}
-
-/**
- * Execute the get_task_context tool.
- * Returns enriched context for a task/issue.
- */
-export async function executeGetTaskContext(args: GetTaskContextArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: z.infer<typeof AgentTaskContextSchema>;
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const service = new AgentContextService(factory);
-
-    // Service takes (issueId, issueNumber) — pass the number as string;
-    // the service resolves the node ID internally if needed.
-    const context = await service.getTaskContext(String(args.issueNumber), args.issueNumber);
-
-    return {
-      content: [
-        { type: "text", text: `Context for issue #${args.issueNumber}: ${context.issue.title}` },
-      ],
-      structuredContent: context,
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
-  }
-}
-
-/**
- * Execute the agent_heartbeat tool.
- * Records agent liveness and progress.
- */
-export async function executeAgentHeartbeat(args: AgentHeartbeatArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: { success: boolean; message?: string };
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const store = new AgentStore(factory);
-    const contextService = new AgentContextService(factory);
-    const service = new TaskCheckoutService(factory, store, contextService);
-
-    await service.processHeartbeat({
-      ...args,
-      timestamp: new Date().toISOString(),
-    });
-
-    const progressText = args.progress != null ? ` (${args.progress}%)` : "";
-    return {
-      content: [{ type: "text", text: `Heartbeat received for ${args.agentId}${progressText}` }],
-      structuredContent: { success: true, message: "Heartbeat recorded" },
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
-  }
-}
-
-/**
- * Execute the submit_work_product tool.
- * Records a work product on the issue.
- */
-export async function executeSubmitWorkProduct(args: SubmitWorkProductArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: z.infer<typeof WorkProductSchema>;
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const wpStore = new WorkProductStore(factory);
-    const service = new WorkProductService(factory, wpStore);
-
-    const product: WorkProduct = {
-      id: `wp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      agentId: args.agentId,
-      taskId: args.taskId,
-      branch: args.branch,
-      prNumber: args.prNumber,
-      commitShas: args.commitShas,
-      filesChanged: args.filesChanged,
-      testResults:
-        args.testsTotal != null
-          ? {
-              passed: args.testsPassed ?? 0,
-              failed: args.testsFailed ?? 0,
-              skipped: 0,
-              total: args.testsTotal,
-            }
-          : undefined,
-      summary: args.summary,
-      submittedAt: new Date().toISOString(),
-    };
-
-    await service.submitWorkProduct(product);
-
-    return {
-      content: [{ type: "text", text: `Work product submitted for task ${args.taskId}` }],
-      structuredContent: product,
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
-  }
-}
-
-/**
- * Execute the get_agent_activity tool.
- * Returns activity dashboard for all agents.
- */
-export async function executeGetAgentActivity(args: GetAgentActivityArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: { agents: AgentActivityEntry[]; total: number; timestamp: string };
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const store = new AgentStore(factory);
-    const budgetService = new AgentBudgetService(store);
-
-    let agents = await store.listAgents();
-
-    if (!args.includeOffline) {
-      agents = agents.filter((a) => a.status !== "offline");
+    const author = review.user?.login ?? "unknown";
+    const current = latest.get(author);
+    if (!current || isNewerReview(review, current)) {
+      latest.set(author, review);
     }
-
-    const now = new Date();
-    const entries: AgentActivityEntry[] = await Promise.all(
-      agents.map(async (agent) => {
-        const lastHb = agent.lastHeartbeat ? new Date(agent.lastHeartbeat) : undefined;
-        const ageMs = lastHb ? now.getTime() - lastHb.getTime() : undefined;
-        const isStale = ageMs != null && ageMs > 30 * 60 * 1000;
-
-        let budgetStatus: AgentActivityEntry["budgetStatus"];
-        try {
-          const status = await budgetService.getBudgetStatus(agent.id);
-          budgetStatus = {
-            usagePercent: status.usagePercent,
-            isWarning: status.isWarning,
-            isExhausted: status.isExhausted,
-          };
-        } catch {
-          // Budget status is optional; leave undefined on failure
-        }
-
-        return {
-          agent: {
-            id: agent.id,
-            name: agent.name,
-            role: agent.role,
-            runtime: agent.runtime,
-            status: agent.status,
-          },
-          currentTask: agent.currentTaskId
-            ? {
-                issueId: agent.currentTaskId,
-                title: agent.currentTaskTitle ?? "Unknown",
-                // Approximation: no dedicated claimedAt on Agent; lastHeartbeat
-                // is updated on claim, so it's the closest available timestamp.
-                claimedAt: agent.lastHeartbeat ?? agent.registeredAt,
-              }
-            : undefined,
-          lastHeartbeat: agent.lastHeartbeat,
-          heartbeatAge: ageMs != null ? `${Math.round(ageMs / 60000)}m` : undefined,
-          isStale,
-          budgetStatus,
-          completedToday: 0, // Not populated: requires scanning all work products per agent per day
-          heartbeatHistory: Array.isArray(agent.metadata?.heartbeatHistory)
-            ? (
-                agent.metadata.heartbeatHistory as Array<{
-                  timestamp: string;
-                  status: string;
-                  progress?: number;
-                  progressSummary?: string;
-                }>
-              ).slice(0, 10)
-            : undefined,
-        };
-      })
-    );
-
-    const result = {
-      agents: entries,
-      total: entries.length,
-      timestamp: now.toISOString(),
-    };
-
-    return {
-      content: [{ type: "text", text: `${entries.length} agent(s) active` }],
-      structuredContent: result,
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
   }
-}
 
-/**
- * Execute the get_budget_status tool.
- * Returns token budget status for an agent.
- */
-export async function executeGetBudgetStatus(args: GetBudgetStatusArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: BudgetStatus;
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const store = new AgentStore(factory);
-    const service = new AgentBudgetService(store);
-
-    const status = await service.getBudgetStatus(args.agentId);
-
-    return {
-      content: [
-        {
-          type: "text",
-          text: `Budget for ${status.agentName}: ${status.usagePercent.toFixed(1)}% used (${status.remainingTokens} remaining)`,
-        },
-      ],
-      structuredContent: status,
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
-  }
-}
-
-/**
- * Execute the set_agent_budget tool.
- * Configures token budget for an agent.
- */
-export async function executeSetAgentBudget(args: SetAgentBudgetArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: BudgetStatus;
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const store = new AgentStore(factory);
-    const service = new AgentBudgetService(store);
-
-    await service.setBudget(
-      args.agentId,
-      args.totalTokens,
-      args.warningFraction,
-      args.resetPeriod,
-      args.hardStop
-    );
-
-    const status = await service.getBudgetStatus(args.agentId);
-
-    return {
-      content: [
-        {
-          type: "text",
-          text: `Budget set for agent ${args.agentId}: ${args.totalTokens} tokens`,
-        },
-      ],
-      structuredContent: status,
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
-  }
+  return latest;
 }
 
 /**
@@ -1209,6 +756,7 @@ export async function executeCheckWorkStatus(args: CheckWorkStatusArgs): Promise
   content: Array<{ type: "text"; text: string }>;
   structuredContent: {
     taskId: string;
+    prNumber?: number;
     prState?: string;
     reviewStatus?: string;
     reviewComments?: Array<{ author: string; state: string; body: string }>;
@@ -1253,12 +801,8 @@ export async function executeCheckWorkStatus(args: CheckWorkStatusArgs): Promise
       pull_number: prNumber,
     });
 
-    // Fetch reviews
-    const { data: reviews } = await octokit.rest.pulls.listReviews({
-      owner: config.owner,
-      repo: config.repo,
-      pull_number: prNumber,
-    });
+    // Fetch reviews (paginated: the REST endpoint serves 30 per page by default)
+    const reviews = await fetchPullRequestReviews(octokit, config.owner, config.repo, prNumber);
 
     // Determine PR state
     let prState: string;
@@ -1271,14 +815,7 @@ export async function executeCheckWorkStatus(args: CheckWorkStatusArgs): Promise
     }
 
     // Determine review status from the latest substantive review per reviewer
-    const reviewMap = new Map<string, { state: string; body: string }>();
-    for (const review of reviews) {
-      if (review.state === "COMMENTED" && !review.body) continue;
-      reviewMap.set(review.user?.login ?? "unknown", {
-        state: review.state,
-        body: review.body ?? "",
-      });
-    }
+    const reviewMap = selectLatestReviews(reviews);
 
     let reviewStatus = "pending";
     const hasApproval = [...reviewMap.values()].some((r) => r.state === "APPROVED");
@@ -1295,7 +832,7 @@ export async function executeCheckWorkStatus(args: CheckWorkStatusArgs): Promise
     const reviewComments = [...reviewMap.entries()].map(([author, r]) => ({
       author,
       state: r.state,
-      body: r.body,
+      body: r.body ?? "",
     }));
 
     // Determine action required
@@ -1318,199 +855,12 @@ export async function executeCheckWorkStatus(args: CheckWorkStatusArgs): Promise
       content: [{ type: "text", text: summary }],
       structuredContent: {
         taskId: args.taskId,
+        prNumber,
         prState,
         reviewStatus,
         reviewComments,
         actionRequired,
       },
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
-  }
-}
-
-/**
- * Execute the reclaim_stale_tasks tool.
- * Reclaims tasks from agents with stale heartbeats.
- */
-export async function executeReclaimStaleTasks(args: ReclaimStaleTasksArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: { reclaimed: number; details: Array<{ agentId: string; taskId: string }> };
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const store = new AgentStore(factory);
-    const contextService = new AgentContextService(factory);
-    const service = new TaskCheckoutService(factory, store, contextService);
-
-    const result = await service.reclaimStaleTasks(args.timeoutMinutes);
-
-    return {
-      content: [{ type: "text", text: `Reclaimed ${result.reclaimed} stale task(s)` }],
-      structuredContent: result,
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
-  }
-}
-
-/**
- * Execute the record_usage tool.
- * Records token usage against an agent's budget.
- */
-export async function executeRecordUsage(args: RecordUsageArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: BudgetStatus;
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const store = new AgentStore(factory);
-    const service = new AgentBudgetService(store);
-
-    const status = await service.recordReportedUsage(args.agentId, args.tokensUsed);
-
-    return {
-      content: [
-        {
-          type: "text",
-          text: `Recorded ${args.tokensUsed} tokens for ${status.agentName} — ${status.usagePercent.toFixed(1)}% used${status.isExhausted ? " (BUDGET EXHAUSTED)" : ""}`,
-        },
-      ],
-      structuredContent: status,
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
-  }
-}
-
-/**
- * Execute the submit_for_review tool.
- * Moves a task into the review queue.
- */
-export async function executeSubmitForReview(args: SubmitForReviewArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: { success: boolean; message?: string };
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const store = new AgentStore(factory);
-    const contextService = new AgentContextService(factory);
-    const service = new TaskCheckoutService(factory, store, contextService);
-
-    const result = await service.submitForReview(args.agentId, args.taskId, args.summary);
-
-    return {
-      content: [{ type: "text", text: result.message }],
-      structuredContent: result,
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
-  }
-}
-
-/**
- * Execute the approve_task tool.
- * Approves a reviewed task and completes it.
- */
-export async function executeApproveTask(args: ApproveTaskArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: { success: boolean; message?: string };
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const store = new AgentStore(factory);
-    const contextService = new AgentContextService(factory);
-    const service = new TaskCheckoutService(factory, store, contextService);
-
-    const result = await service.approveTask(args.reviewerId, args.taskId, args.summary);
-
-    return {
-      content: [{ type: "text", text: result.message }],
-      structuredContent: result,
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
-  }
-}
-
-/**
- * Execute the reject_task tool.
- * Rejects a reviewed task and returns it to the pool.
- */
-export async function executeRejectTask(args: RejectTaskArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: { success: boolean; message?: string };
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const store = new AgentStore(factory);
-    const contextService = new AgentContextService(factory);
-    const service = new TaskCheckoutService(factory, store, contextService);
-
-    const result = await service.rejectTask(args.reviewerId, args.taskId, args.feedback);
-
-    return {
-      content: [{ type: "text", text: result.message }],
-      structuredContent: result,
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
-  }
-}
-
-/**
- * Execute the setup_agent_fields tool.
- * Idempotently provisions the agent orchestration custom fields on a project.
- */
-export async function executeSetupAgentFields(args: SetupAgentFieldsArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: { created: string[]; existing: string[] };
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const setup = new ProjectFieldSetup(factory);
-
-    const result = await setup.ensureFields(args.projectId);
-
-    const text =
-      result.created.length > 0
-        ? `Agent fields created: ${result.created.join(", ")}`
-        : `Agent fields already present: ${result.existing.join(", ")}`;
-
-    return {
-      content: [{ type: "text", text }],
-      structuredContent: result,
-    };
-  } catch (error) {
-    throw mapErrorToMCPError(error);
-  }
-}
-
-/**
- * Execute the get_agent_metrics tool.
- * Returns aggregate and per-agent orchestration metrics.
- */
-export async function executeGetAgentMetrics(args: GetAgentMetricsArgs): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  structuredContent: AgentMetrics;
-}> {
-  try {
-    const factory = createGitHubFactory();
-    const store = new AgentStore(factory);
-    const wpStore = new WorkProductStore(factory);
-    const service = new AgentMetricsService(factory, store, wpStore);
-
-    const metrics = await service.getMetrics(args.staleAfterMinutes);
-
-    const text =
-      `Agents: ${metrics.totalAgents} (${metrics.activeAgents} active, ${metrics.staleAgents} stale, ${metrics.budgetExhaustedAgents} budget-exhausted)\n` +
-      `Tasks: ${metrics.totalTasksInProgress} in progress, ${metrics.totalTasksCompleted} completed\n` +
-      `Budget: ${metrics.totalTokensUsed}/${metrics.totalTokensBudget} tokens (${metrics.overallBudgetUsagePercent}%)` +
-      (metrics.isTruncated ? "\n(approximate — work-product comment scan hit its page limit)" : "");
-
-    return {
-      content: [{ type: "text", text }],
-      structuredContent: metrics,
     };
   } catch (error) {
     throw mapErrorToMCPError(error);
